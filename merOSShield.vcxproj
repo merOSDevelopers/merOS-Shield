@@ -54,7 +54,7 @@
     </ClCompile>
     <Link>
       <SubSystem>Windows</SubSystem>
-      <AdditionalDependencies>d2d1.lib;dwrite.lib;winhttp.lib;comctl32.lib;normaliz.lib;windowscodecs.lib;ole32.lib;mfplat.lib;mfreadwrite.lib;mfuuid.lib;shlwapi.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>d2d1.lib;dwrite.lib;winhttp.lib;comctl32.lib;normaliz.lib;windowscodecs.lib;ole32.lib;mfplat.lib;mfreadwrite.lib;mfuuid.lib;shlwapi.lib;winmm.lib;%(AdditionalDependencies)</AdditionalDependencies>
       <RandomizedBaseAddress>true</RandomizedBaseAddress>
       <DataExecutionPrevention>true</DataExecutionPrevention>
       <CETCompat>true</CETCompat>
@@ -98,6 +98,10 @@
     <ClCompile Include="src\main.cpp" />
     <ClCompile Include="src\net.cpp" />
     <ClCompile Include="src\style.cpp" />
+    <ClCompile Include="src\svg.cpp" />
+    <ClCompile Include="src\json.cpp" />
+    <ClCompile Include="src\youtube.cpp" />
+    <ClCompile Include="src\updater.cpp" />
     <ClCompile Include="src\url.cpp" />
     <ClCompile Include="src\view.cpp" />
     <ClCompile Include="src\js\js_builtins.cpp" />
@@ -107,10 +111,16 @@
     <ClCompile Include="src\js\js_parser.cpp" />
     <ClCompile Include="src\js\js_runtime.cpp" />
     <ClCompile Include="src\js\js_intl.cpp" />
+    <ClCompile Include="src\js\js_media.cpp" />
+    <ClCompile Include="src\media\mp4.cpp" />
+    <ClCompile Include="src\media\media_player.cpp" />
+    <ClCompile Include="src\media\yt_stream.cpp" />
     <ClCompile Include="src\video_decoder.cpp" />
     <ClCompile Include="src\i18n.cpp" />
   </ItemGroup>
   <ItemGroup>
+    <ClInclude Include="src\updater.h" />
+    <ClInclude Include="src\version.h" />
     <ClInclude Include="src\blocklist.h" />
     <ClInclude Include="src\css.h" />
     <ClInclude Include="src\dom.h" />
@@ -118,12 +128,22 @@
     <ClInclude Include="src\layout.h" />
     <ClInclude Include="src\net.h" />
     <ClInclude Include="src\style.h" />
+    <ClInclude Include="src\svg.h" />
+    <ClInclude Include="src\json.h" />
+    <ClInclude Include="src\youtube.h" />
     <ClInclude Include="src\url.h" />
     <ClInclude Include="src\util.h" />
     <ClInclude Include="src\view.h" />
     <ClInclude Include="src\video_decoder.h" />
     <ClInclude Include="src\i18n.h" />
     <ClInclude Include="src\js\js.h" />
+    <ClInclude Include="src\js\js_regex.h" />
+    <ClInclude Include="src\js\js_regex_tables.h" />
+    <ClInclude Include="src\media\mp4.h" />
+    <ClInclude Include="src\media\track_buffer.h" />
+    <ClInclude Include="src\media\media_player.h" />
+    <ClInclude Include="src\media\yt_stream.h" />
+    <ClInclude Include="src\js\js_bigint.h" />
     <ClInclude Include="src\js\js_ast.h" />
     <ClInclude Include="src\js\js_intl.h" />
   </ItemGroup>

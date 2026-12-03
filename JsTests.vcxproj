@@ -54,7 +54,7 @@
     </ClCompile>
     <Link>
       <SubSystem>Console</SubSystem>
-      <AdditionalDependencies>normaliz.lib;winhttp.lib;mfplat.lib;mfreadwrite.lib;mfuuid.lib;shlwapi.lib;%(AdditionalDependencies)</AdditionalDependencies>
+      <AdditionalDependencies>normaliz.lib;winhttp.lib;mfplat.lib;mfreadwrite.lib;mfuuid.lib;shlwapi.lib;winmm.lib;ole32.lib;%(AdditionalDependencies)</AdditionalDependencies>
       <RandomizedBaseAddress>true</RandomizedBaseAddress>
       <DataExecutionPrevention>true</DataExecutionPrevention>
       <CETCompat>true</CETCompat>
@@ -102,6 +102,11 @@
     <ClCompile Include="src\js\js_parser.cpp" />
     <ClCompile Include="src\js\js_runtime.cpp" />
     <ClCompile Include="src\js\js_intl.cpp" />
+    <ClCompile Include="src\js\js_media.cpp" />
+    <ClCompile Include="src\media\mp4.cpp" />
+    <ClCompile Include="src\media\media_player.cpp" />
+    <ClCompile Include="src\media\yt_stream.cpp" />
+    <ClCompile Include="src\json.cpp" />
     <ClCompile Include="src\net.cpp" />
     <ClCompile Include="src\video_decoder.cpp" />
     <ClCompile Include="src\i18n.cpp" />
