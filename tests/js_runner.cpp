@@ -4,6 +4,8 @@
 #include "js.h"
 #include "../dom.h"
 #include "../url.h"
+#include "../style.h"
+#include "../css.h"
 #include <atomic>
 #include <cstdio>
 #include <fstream>
@@ -11,9 +13,16 @@
 #include <locale>
 #include <algorithm>
 #include <windows.h>
+#include <deque>
+#include <mutex>
+#include <thread>
 using namespace mer::js;
 using mer::Node;
 static std::atomic<int> g_frames{0};
+// Host::RunAsync: is gercek is parcaciginda, sonuc (done) ana donguye kuyruklanir (sayfa is parcacigi gibi)
+static std::mutex g_doneMu;
+static std::deque<std::function<void()>> g_done;
+static std::atomic<int> g_pending{0};
 struct TestHost : Host {
   void Log(int, const std::wstring&) override {}
   void Navigate(const std::wstring&) override {}
@@ -21,10 +30,41 @@ struct TestHost : Host {
   std::wstring Resolve(const std::wstring& r) override { return mer::ResolveUrl(L"https://ornek.com/", r); }
   void ViewportSize(double& w, double& h) override { w = 1200; h = 800; }
   bool NodeRect(const Node*, double& x, double& y, double& w, double& h) override { x = y = 0; w = 100; h = 20; return true; }
+  // getComputedStyle: belgedeki <style> ogelerinden (CSSOM dahil) gercek stil hesabi
+  mer::Document* doc = nullptr;
+  Runtime* rtp = nullptr;
+  std::vector<mer::Style> styles;
+  const mer::Style* NodeStyle(const Node* n) override {
+    if (!doc || !n || n->id < 0) return nullptr;
+    if (styles.empty() || (rtp && rtp->dirty)) {
+      mer::StyleSheet sh;
+      std::vector<const Node*> st{doc->root.get()};
+      while (!st.empty()) {
+        const Node* e = st.back(); st.pop_back();
+        if (e->kind == Node::Elem && e->name == L"style") { sh.Add(mer::StyleText(e)); continue; }
+        for (size_t i = e->kids.size(); i-- > 0;) st.push_back(e->kids[i].get());
+      }
+      sh.BuildIndex();
+      mer::StyleContext ctx; ctx.vw = 1200; ctx.vh = 800; ctx.scripting = true;
+      styles = mer::ComputeStyles(*doc, sh, ctx);
+      if (rtp) rtp->dirty = false;
+    }
+    return size_t(n->id) < styles.size() ? &styles[size_t(n->id)] : nullptr;
+  }
   void SetUrlNoNav(const std::wstring&) override {}
   void HistoryGo(int) override {}
   void RequestScript(Node*, const std::wstring&) override {}
   void SubmitForm(Node*, Node*) override {}
+  bool RunAsync(std::function<void()> work, std::function<void()> done) override {
+    if (getenv("MER_RUNNER_SYNC")) return false;
+    g_pending++;
+    std::thread([work, done]() {
+      try { work(); } catch (...) {}
+      { std::lock_guard<std::mutex> lk(g_doneMu); g_done.push_back(done); }
+      g_pending--;
+    }).detach();
+    return true;
+  }
   std::function<void(int, int, std::shared_ptr<std::vector<uint8_t>>)> VideoSink(const Node*) override {
     return [](int, int, std::shared_ptr<std::vector<uint8_t>>) { g_frames++; };
   }
@@ -45,12 +85,25 @@ int main(int argc, char** argv) {
   std::unique_ptr<mer::Document> doc;
   TestHost host;
   Runtime rt;
-  if (dom) { doc = mer::ParseHTML(L"<html><head><title>t</title></head><body></body></html>"); rt.AttachDocument(doc.get(), &host); }
+  if (dom) { doc = mer::ParseHTML(L"<html><head><title>t</title></head><body></body></html>"); rt.AttachDocument(doc.get(), &host); host.doc = doc.get(); host.rtp = &rt; }
   std::wstring out; bool ok = rt.EvalForTest(w, out);
+  if (dom && getenv("MER_RUNNER_LOAD")) rt.FireLoadEvents();   // DOMContentLoaded + <link> load + window load
   if (!ok) printf("ilk calistirma hatasi: %s\n", U8(out).c_str());
   size_t cells0 = rt.CellCount(), cellsMax = cells0;
-  for (int i = 0; i < 100000 && rt.NextTimerDue() >= 0; i++) {
+  const double t0 = rt.Now();
+  const double maxMs = getenv("MER_RUNNER_MAXMS") ? atof(getenv("MER_RUNNER_MAXMS")) : 60000;
+  for (int i = 0; i < 2000000; i++) {
+    if (rt.Now() - t0 > maxMs) { printf("[zaman asimi: %.0f ms]\n", maxMs); break; }
+    std::deque<std::function<void()>> d;
+    { std::lock_guard<std::mutex> lk(g_doneMu); d.swap(g_done); }
+    if (!d.empty()) { for (auto& fn : d) fn(); continue; }
     double due = rt.NextTimerDue();
+    if (due < 0) {
+      if (g_pending.load() > 0) { Sleep(1); continue; }
+      break;
+    }
+    // bekleyen ag islemi varken zaman sanal olarak atlanmaz (zaman asimi zamanlayicilari erken calismasin)
+    if (g_pending.load() > 0 && due > rt.Now()) { Sleep(1); continue; }
     // medya etkinse gercek zaman: oynatici kendi is parcaciginda gercek saatle ilerler
     if (rt.media && MediaNextDue(rt) >= 0) {
       double now = rt.Now();

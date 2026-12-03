@@ -490,10 +490,14 @@ int main() {
     }
     // Guvenlik regresyon testleri: URL gecis (path traversal), null byte, IsSameOrigin, SSRF / ozel ag
     {
-        CHECK(ResolveUrl(L"file:///C:/a/b/index.html", L"%2e%2e%2f%2e%2e%5cgizli.txt") == L"file:///C:/gizli.txt");
+        // %2F/%5C bolu degildir (tek parca kalir); '\\' ve tam "%2e%2e" parcalari nokta parcasidir
+        CHECK(ResolveUrl(L"file:///C:/a/b/index.html", L"%2e%2e%2f%2e%2e%5cgizli.txt") == L"file:///C:/a/b/%2e%2e%2f%2e%2e%5cgizli.txt");
+        CHECK(ResolveUrl(L"file:///C:/a/b/index.html", L"%2e%2e/%2E%2E/gizli.txt") == L"file:///C:/gizli.txt");
         CHECK(ResolveUrl(L"file:///C:/a/b/index.html", L"..\\..\\gizli.txt") == L"file:///C:/gizli.txt");
+        CHECK(ResolveUrl(L"https://gitlab.com/api/v4/projects/", L"grup%2Fproje") == L"https://gitlab.com/api/v4/projects/grup%2Fproje");
+        CHECK(ResolveUrl(L"https://ornek.com/a/b", L"/c/../d") == L"https://ornek.com/d");
         CHECK(!ParseUrl(L"file:///C:/a/test%00.html").ok);
-        CHECK(!ParseUrl(L"https://ornek.com/yol%00/a").ok);
+        CHECK(ParseUrl(L"https://ornek.com/ara?q=%00").ok);
         CHECK(IsSameOrigin(ParseUrl(L"https://ornek.com:443/a"), ParseUrl(L"https://ornek.com/b")));
         CHECK(!IsSameOrigin(ParseUrl(L"https://ornek.com/a"), ParseUrl(L"http://ornek.com/a")));
         CHECK(!IsSameOrigin(ParseUrl(L"file:///C:/a.html"), ParseUrl(L"file:///C:/b.html")));

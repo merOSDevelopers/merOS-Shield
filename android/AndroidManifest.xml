@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.meros.shield"
+    android:versionCode="6" android:versionName="0.6-deneysel">
+    <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="34" />
+    <uses-permission android:name="android.permission.INTERNET" />
+    <application android:label="merOS Shield" android:hasCode="true" android:extractNativeLibs="true"
+        android:usesCleartextTraffic="true" android:hardwareAccelerated="true" android:largeHeap="true"
+        android:theme="@0x010302e3" android:icon="@ICON" android:roundIcon="@ICON">
+        <activity android:name="com.meros.shield.Main" android:exported="true" android:launchMode="1"
+            android:configChanges="0xfb0" android:windowSoftInputMode="0x10">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="http" />
+                <data android:scheme="https" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>
