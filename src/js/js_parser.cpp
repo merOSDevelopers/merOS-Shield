@@ -2,6 +2,7 @@
 // ES2015+ alt kumesi: let/const, ok fonksiyonlari, siniflar, sablon dizeler,
 // destructuring, spread/rest, varsayilan parametreler, ?. ve ??, async/await ve uretec sozdizimi.
 #include "js_ast.h"
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <cwctype>
@@ -123,7 +124,7 @@ public:
             if (i_ >= n) { t.t = T_EOF; out.push_back(t); break; }
             if (out.size() > 4000000) Err(L"betik cok buyuk");
             wchar_t c = s_[i_];
-            if (IsIdStart(c) || c == L'\\' || (c == L'#' && i_ + 1 < n && IsIdStart(s_[i_ + 1]))) {
+            if (IsIdStart(c) || c == L'\\' || (c == L'#' && i_ + 1 < n && (IsIdStart(s_[i_ + 1]) || s_[i_ + 1] == L'\\'))) {
                 std::wstring id;
                 // hizli yol: kacissiz tanimlayici tek seferde kopyalanir
                 {
@@ -490,11 +491,34 @@ Str MkStr(const std::wstring& s) { return std::make_shared<const std::wstring>(s
 
 bool g_lazyParsing = true;
 
+// Sinif ozel adlari (#x): her sinif govdesi benzersiz kimlikli bir kapsamdir. '#x' basvurulari ayristirma
+// bittikten sonra (ileri basvurular ve tembel govdeler dahil) bildiren en yakin sinifa gore
+// "\x03<kimlik>#x" gizli anahtarina cevrilir. Calisma zamani bu onekte yalnizca nesnenin kendi
+// ozelligine bakar (marka denetimi) ve anahtarlar Object.keys / JSON / for-in'de gorunmez.
+struct PrivScope { int id = 0; std::vector<std::wstring> names; std::shared_ptr<PrivScope> parent; };
+struct PrivRef { Ast* node; std::shared_ptr<PrivScope> scope; };
+static std::atomic<int> g_privIds{0};
+
+static void ResolvePrivate(std::vector<PrivRef>& refs, Script& sc) {
+    for (auto& r : refs) {
+        const std::wstring& nm = *r.node->str;
+        for (auto s = r.scope; s; s = s->parent) {
+            if (std::find(s->names.begin(), s->names.end(), nm) != s->names.end()) {
+                r.node->str = sc.Intern(L"\x03" + std::to_wstring(s->id) + nm);
+                r.node->atom = nullptr;
+                break;
+            }
+        }
+    }
+    refs.clear();
+}
+
 class Parser {
 public:
     Parser(std::vector<Tok> toks, Script& sc, std::vector<FuncInfo*>& fstack, std::shared_ptr<const std::wstring> src = nullptr)
         : t_(std::move(toks)), sc_(sc), fs_(fstack), src_(std::move(src)) {}
     friend void ::mer::js::EnsureParsed(FuncInfo* fi);
+    friend void ::mer::js::ParseProgramEx(const std::wstring& src, Script& out, bool module);
 
     Ast* ParseProgramBody() {
         Ast* p = sc_.New(K::Program, 1);
@@ -502,6 +526,8 @@ public:
         p->flag2 = HasLexical(p->list);
         return p;
     }
+
+    void FinishPrivate() { ResolvePrivate(ownRefs_, sc_); }
 
     Ast* ParseSingleExpression() {
         Ast* e = Expression(false);
@@ -519,6 +545,10 @@ private:
     int nest_ = 0;
     std::vector<bool> asyncCtx_{false};
     std::vector<bool> genCtx_{false};
+    std::shared_ptr<PrivScope> priv_;           // gecerli sinif ozel ad kapsami
+    std::vector<PrivRef> ownRefs_;
+    std::vector<PrivRef>* refs_ = &ownRefs_;    // alt ayristiricilar (sablon ifadeleri) ust listeye yazar
+    void PrivUse(Ast* n) { if (n && n->str && !n->str->empty() && (*n->str)[0] == L'#') refs_->push_back({n, priv_}); }
 
     struct NestGuard {
         int& n;
@@ -561,6 +591,23 @@ private:
     FuncInfo* NewFunc() {
         sc_.funcs.emplace_back(new FuncInfo());
         return sc_.funcs.back().get();
+    }
+    // Kaynak araligini kaydet: beginTok belirtecinden, simdiki belirtecin basina kadar (sondaki bosluklar atilir)
+    void SetSrc(FuncInfo* f, size_t beginTok) {
+        if (!src_ || !f || beginTok >= t_.size()) return;
+        uint32_t b = t_[beginTok].pos;
+        uint32_t e = AtEOF() ? uint32_t(src_->size()) : Cur().pos;
+        if (e > src_->size()) e = uint32_t(src_->size());
+        while (e > b && iswspace((*src_)[e - 1])) e--;
+        // sonda kalan ayirici (, ; ) bir onceki belirtece aitse dahil etme: son belirtecin sonu
+        if (i_ > beginTok && i_ - 1 < t_.size()) {
+            const Tok& last = t_[i_ - 1];
+            if (last.t == T_Punct && last.pos + last.v.size() <= e) e = last.pos + uint32_t(last.v.size());
+        }
+        if (e <= b) return;
+        f->srcText = src_;
+        f->srcBegin = b;
+        f->srcEnd = e;
     }
 
     void AddVarNames(Ast* pat) {
@@ -1028,6 +1075,7 @@ private:
                 lz->line = t_[i_].line;
                 f->lazy = std::move(lz);
                 f->script = &sc_;
+                f->priv = priv_;
                 i_ = j + 1;
                 return;
             }
@@ -1046,6 +1094,7 @@ private:
         int ln = Line();
         // "(function(){...})()" / "!function(){...}()": hemen cagrilacak - tembel ayristirma faydasiz
         bool iife = i_ > 0 && t_[i_ - 1].t == T_Punct && (StrEq(t_[i_ - 1].v, L"(") || StrEq(t_[i_ - 1].v, L"!"));
+        size_t beginTok = isAsync && i_ > 0 ? i_ - 1 : i_;
         i_++; // function
         FuncInfo* f = NewFunc();
         f->isAsync = isAsync;
@@ -1062,11 +1111,13 @@ private:
         fs_.pop_back();
         eagerNext_ = iife;
         FunctionBody(f);
+        SetSrc(f, beginTok);
         if (decl && !fs_.empty()) fs_.back()->varNames.push_back(f->name);
         return fn;
     }
 
-    Ast* MethodFunction(int kind, bool isAsync, bool isGen, const std::wstring& name) {
+    Ast* MethodFunction(int kind, bool isAsync, bool isGen, const std::wstring& name, size_t beginTok = size_t(-1)) {
+        if (beginTok == size_t(-1)) beginTok = i_;
         FuncInfo* f = NewFunc();
         f->kind = kind;
         f->isAsync = isAsync;
@@ -1078,6 +1129,7 @@ private:
         Params(f);
         fs_.pop_back();
         FunctionBody(f);
+        SetSrc(f, beginTok);
         return fn;
     }
 
@@ -1085,6 +1137,7 @@ private:
         // i_ parametrelerin basinda: ya tek tanimlayici ya da '('
         (void)paramStart;
         int ln = Line();
+        size_t beginTok = isAsync && i_ > 0 ? i_ - 1 : i_;
         FuncInfo* f = NewFunc();
         f->arrow = true;
         f->isAsync = isAsync;
@@ -1122,6 +1175,7 @@ private:
             fs_.pop_back();
             if (f->usesArgs && fs_.size() > 0) fs_.back()->usesArgs = true;
         }
+        SetSrc(f, beginTok);
         return fn;
     }
 
@@ -1150,6 +1204,7 @@ private:
 
     Ast* ClassNode(bool decl) {
         int ln = Line();
+        size_t classTok = i_;
         i_++; // class
         Ast* c = sc_.New(K::Class, ln);
         c->flag2 = decl;
@@ -1159,6 +1214,11 @@ private:
         } else if (decl) Err(L"sinif adi bekleniyordu");
         if (IsId(L"extends")) { i_++; c->a = LeftHandSide(); }
         Expect(L"{");
+        auto scope = std::make_shared<PrivScope>();
+        scope->id = ++g_privIds;
+        scope->parent = priv_;
+        priv_ = scope;
+        struct PrivGuard { std::shared_ptr<PrivScope>& p; std::shared_ptr<PrivScope> s; ~PrivGuard() { p = s; } } pg{priv_, scope->parent};
         while (!Eat(L"}")) {
             if (AtEOF()) Err(L"'}' bekleniyordu");
             if (Eat(L";")) continue;
@@ -1181,6 +1241,7 @@ private:
             }
             bool isAsync = false, isGen = false;
             int kind = 0;
+            size_t memberTok = i_;
             if (IsId(L"async") && !IsP(L"(", 1) && !IsP(L"=", 1) && !PeekT(1).nl) { i_++; isAsync = true; }
             if (Eat(L"*")) isGen = true;
             if ((IsId(L"get") || IsId(L"set")) && !IsP(L"(", 1) && !IsP(L"=", 1) && !IsP(L";", 1) && !IsP(L"}", 1)) {
@@ -1191,10 +1252,15 @@ private:
             m->a = PropertyKey(computed);
             m->flag = computed;
             std::wstring nm = (!computed && m->a->str) ? *m->a->str : L"";
+            if (!computed && !nm.empty() && nm[0] == L'#') {
+                if (nm == L"#constructor") Err(L"'#constructor' ozel adi kullanilamaz");
+                if (std::find(scope->names.begin(), scope->names.end(), nm) == scope->names.end()) scope->names.push_back(nm);
+                PrivUse(m->a);
+            }
             if (IsP(L"(")) {
                 bool isCtor = !m->isStatic && !computed && StrEq(nm, L"constructor") && kind == 0;
                 m->kind = uint8_t(kind);
-                m->b = MethodFunction(isCtor ? 4 : (kind == 1 ? 2 : kind == 2 ? 3 : 1), isAsync, isGen, nm);
+                m->b = MethodFunction(isCtor ? 4 : (kind == 1 ? 2 : kind == 2 ? 3 : 1), isAsync, isGen, nm, memberTok);
                 if (isCtor) { c->b = m->b; continue; }
             } else {
                 m->kind = 3; // alan
@@ -1215,6 +1281,8 @@ private:
             c->list.push_back(m);
         }
         if (decl && !c->str) Err(L"sinif adi bekleniyordu");
+        c->fi = NewFunc();   // yalnizca kaynak araligi (toString)
+        SetSrc(c->fi, classTok);
         return c;
     }
 
@@ -1279,7 +1347,8 @@ private:
             if (StrEq(Cur().v, L"yield") && genCtx_.back()) {
                 i_++;
                 Ast* y = sc_.New(K::Yield, ln);
-                if (Eat(L"*")) y->flag = true;
+                // yield* her zaman islenen ister (satir sonu yalnizca yield ile * arasinda yasak)
+                if (!Cur().nl && IsP(L"*")) { i_++; y->flag = true; y->a = Assignment(noIn); return y; }
                 if (!Cur().nl && !IsP(L")") && !IsP(L"]") && !IsP(L"}") && !IsP(L",") && !IsP(L";") && !IsP(L":") && !AtEOF())
                     y->a = Assignment(noIn);
                 return y;
@@ -1459,6 +1528,8 @@ private:
             sub.asyncCtx_ = asyncCtx_;
             sub.genCtx_ = genCtx_;
             sub.nest_ = nest_;
+            sub.priv_ = priv_;
+            sub.refs_ = refs_;
             n->list.push_back(sub.ParseSingleExpression());
         }
         return n;
@@ -1493,6 +1564,7 @@ private:
                 Ast* m = sc_.New(K::Member, l2);
                 m->a = e;
                 m->str = MkStr(IdentName());
+                PrivUse(m);
                 e = m;
             } else if (IsP(L"?.")) {
                 i_++;
@@ -1514,6 +1586,7 @@ private:
                     Ast* m = sc_.New(K::Member, l2);
                     m->a = e;
                     m->str = MkStr(IdentName());
+                    PrivUse(m);
                     m->flag = true;
                     e = m;
                 }
@@ -1547,6 +1620,7 @@ private:
                 Ast* m = sc_.New(K::Member, l2);
                 m->a = e;
                 m->str = MkStr(IdentName());
+                PrivUse(m);
                 e = m;
             } else if (Eat(L"[")) {
                 Ast* m = sc_.New(K::Index, l2);
@@ -1573,6 +1647,15 @@ private:
         NestGuard g(nest_, this);
         int ln = Line();
         const Tok& t = Cur();
+        if (t.t == T_Ident && !t.v.empty() && t.v[0] == L'#' && IsId(L"in", 1)) {
+            // ergonomik marka denetimi: #x in obj
+            Ast* n = sc_.New(K::Str, ln);
+            n->str = MkStr(t.v);
+            n->flag2 = true;   // ozel ad
+            PrivUse(n);
+            i_++;
+            return n;
+        }
         switch (t.t) {
         case T_Num: {
             Ast* n = sc_.New(K::Num, ln);
@@ -1669,6 +1752,7 @@ private:
             Ast* p = sc_.New(K::Property, ln);
             bool isAsync = false, isGen = false;
             int kind = 0;
+            size_t memberTok = i_;
             if (IsId(L"async") && !IsP(L",", 1) && !IsP(L":", 1) && !IsP(L"(", 1) && !IsP(L"}", 1) && !IsP(L"=", 1) && !PeekT(1).nl) { i_++; isAsync = true; }
             if (Eat(L"*")) isGen = true;
             if ((IsId(L"get") || IsId(L"set")) && !IsP(L",", 1) && !IsP(L":", 1) && !IsP(L"(", 1) && !IsP(L"}", 1) && !IsP(L"=", 1)) {
@@ -1684,7 +1768,7 @@ private:
             std::wstring nm = (!computed && p->a->str) ? *p->a->str : L"";
             if (IsP(L"(")) {
                 p->flag2 = true;
-                p->b = MethodFunction(kind == 1 ? 2 : kind == 2 ? 3 : 1, isAsync, isGen, nm);
+                p->b = MethodFunction(kind == 1 ? 2 : kind == 2 ? 3 : 1, isAsync, isGen, nm, memberTok);
             } else if (kind == 0 && Eat(L":")) {
                 p->b = Assignment(false);
             } else if (kind == 0 && shorthandCandidate && !computed) {
@@ -1785,15 +1869,20 @@ static bool MarkSuspend(Ast* n, int depth) {
 
 } // namespace
 
-void ParseProgram(const std::wstring& src, Script& out) {
+void ParseProgram(const std::wstring& src, Script& out) { ParseProgramEx(src, out, false); }
+void ParseModule(const std::wstring& src, Script& out) { ParseProgramEx(src, out, true); }
+
+void ParseProgramEx(const std::wstring& src, Script& out, bool module) {
     Lexer lx(src, 1);
     std::vector<Tok> toks = lx.Run();
     out.funcs.emplace_back(new FuncInfo());
     FuncInfo* top = out.funcs.back().get();
     std::vector<FuncInfo*> fs{top};
-    if (g_lazyParsing) out.source = std::make_shared<const std::wstring>(src);
+    out.source = std::make_shared<const std::wstring>(src);   // tembel govdeler + Function.prototype.toString
     Parser p(std::move(toks), out, fs, out.source);
+    if (module) p.asyncCtx_ = {true};   // modullerde ust duzey await
     out.root = p.ParseProgramBody();
+    p.FinishPrivate();
     out.root->fi = top;
     for (auto& f : out.funcs) f->file = &out.name;
     MarkSuspend(out.root, 0);
@@ -1813,8 +1902,10 @@ void EnsureParsed(FuncInfo* fi) {
     Parser p(std::move(toks), sc, fs, sub);
     p.asyncCtx_ = {fi->isAsync};
     p.genCtx_ = {fi->isGen};
+    p.priv_ = std::static_pointer_cast<PrivScope>(fi->priv);
     Ast* body = p.Block();
     if (!p.AtEOF()) p.Err(L"fonksiyon govdesinden sonra fazla belirtec");
+    p.FinishPrivate();
     fi->body = body;
     fi->lazy.reset();   // basarili: artik tembel degil (hata olursa tembel kalir, tekrar denenir)
     for (size_t i = firstNew; i < sc.funcs.size(); i++) sc.funcs[i]->file = &sc.name;

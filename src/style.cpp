@@ -56,6 +56,7 @@ const NamedColor kColors[] = {
 const float kRootFs = 16.f;
 // Gorunur alan (vw/vh): stil hesaplanan is parcacigina ozel
 thread_local float t_vw = 1280.f, t_vh = 800.f;
+thread_local float t_rootFs = 16.f;   // rem: <html> ogesinin yazi boyutu (ComputeStyles sirasinda)
 
 bool InList(const std::wstring& n, std::initializer_list<const wchar_t*> l) {
     for (auto x : l) if (n == x) return true;
@@ -238,7 +239,7 @@ private:
         if (u == L"px") v.px = f;
         else if (u == L"%") v.pct = f;
         else if (u == L"em") v.px = f * fs_;
-        else if (u == L"rem") v.px = f * kRootFs;
+        else if (u == L"rem") v.px = f * t_rootFs;
         else if (u == L"vw" || u == L"dvw" || u == L"svw" || u == L"lvw" || u == L"cqw" || u == L"cqi") v.px = f * t_vw / 100.f;
         else if (u == L"vh" || u == L"dvh" || u == L"svh" || u == L"lvh" || u == L"cqh" || u == L"cqb") v.px = f * t_vh / 100.f;
         else if (u == L"vmin") v.px = f * std::min(t_vw, t_vh) / 100.f;
@@ -1020,13 +1021,20 @@ void ApplyDecl(Style& s, const Style& parent, const std::wstring& prop, const st
         s.pre = (v == L"pre" || v == L"pre-wrap" || v == L"break-spaces" || v == L"pre-line" || v == L"preserve");
         s.nowrap = (v == L"nowrap" || v == L"pre");
     } else if (prop == L"line-height") {
-        if (v == L"normal") { s.lineHeight = 1.3f; s.lineHeightPx = 0; return; }
+        if (v == L"normal") { s.lineHeight = -1; s.lineHeightPx = 0; return; }
         if (inherit) { s.lineHeight = parent.lineHeight; s.lineHeightPx = parent.lineHeightPx; return; }
         float f; std::wstring u;
         if (ParseNumber(v, f, u) && u.empty()) { s.lineHeight = f; s.lineHeightPx = 0; return; }
-        if (ParseNumber(v, f, u) && u == L"%") { s.lineHeightPx = 0; s.lineHeight = f / 100.f; return; }
+        // yuzde: ogenin yazi boyutuna gore piksele cevrilir ve oyle kalitilir (carpan gibi degil)
+        if (ParseNumber(v, f, u) && u == L"%") { s.lineHeightPx = std::max(0.f, fs * f / 100.f); return; }
         Len l;
         if (ParseLen(v, fs, l) && l.u == Len::Px) s.lineHeightPx = l.v;
+    } else if (prop == L"letter-spacing" || prop == L"word-spacing") {
+        float& dst = prop == L"letter-spacing" ? s.letterSpacing : s.wordSpacing;
+        if (inherit) { dst = prop == L"letter-spacing" ? parent.letterSpacing : parent.wordSpacing; return; }
+        if (v == L"normal" || v == L"initial" || v == L"unset") { dst = 0; return; }
+        Len l;
+        if (ParseLen(v, fs, l) && l.u == Len::Px) dst = std::max(-fs, std::min(l.v, fs * 4));
     } else if (prop == L"list-style-type" || prop == L"list-style") {
         if (v.find(L"none") != std::wstring::npos) s.listType = 2;
         else if (v.find(L"decimal") != std::wstring::npos || v.find(L"roman") != std::wstring::npos || v.find(L"alpha") != std::wstring::npos || v.find(L"latin") != std::wstring::npos) s.listType = 1;
@@ -1386,7 +1394,6 @@ void ApplyUA(Style& s, const Node* n, bool scripting) {
         s.fontSize = fs * f;
         s.weight = 700;
         s.m[0] = s.m[2] = EmLen(mEm, s.fontSize);
-        s.lineHeight = 1.2f;
     };
 
     if (t == L"body") { for (int k = 0; k < 4; k++) s.m[k] = Len{8, Len::Px}; }
@@ -1457,14 +1464,19 @@ void ApplyUA(Style& s, const Node* n, bool scripting) {
     } else if (t == L"caption") { s.align = 1; }
     else if (t == L"button") {
         s.bg = 0xFFE9EBF0; s.inlineBlock = true;
+        s.borderBox = true;   // Chrome UA: button, select ve dugme tipli input border-box'tir
         for (int k = 0; k < 4; k++) { s.bw[k] = 1; s.bc[k] = 0xFFA9B1BF; }
         s.p[0] = s.p[2] = Len{2, Len::Px}; s.p[1] = s.p[3] = Len{6, Len::Px};
         s.align = 1;
+    }
+    else if (t == L"input") {
+        if (auto* ty = n->Attr(L"type")) { std::wstring l = ToLower(*ty); if (l == L"submit" || l == L"button" || l == L"reset") s.borderBox = true; }
     }
     else if (t == L"summary") { s.weight = 700; }
     else if (t == L"fieldset") { for (int k = 0; k < 4; k++) { s.bw[k] = 1; s.bc[k] = 0xFFC0C4CC; s.p[k] = Len{8, Len::Px}; } s.m[0] = s.m[2] = Len{8, Len::Px}; }
     else if (t == L"select" || t == L"option" || t == L"optgroup") {
         if (t != L"select") s.display = Style::None;
+        else s.borderBox = true;
     } else if (t == L"svg") {
         s.inlineBlock = false;
     } else if (t == L"dialog") {
@@ -1546,7 +1558,8 @@ private:
     std::vector<Style>& out_;
     bool scripting_;
 
-    struct Match { bool imp; int spec; int order; const Decl* d; };
+    // layer: kademeli siralama katmani (buyuk = guclu normal bildirim): katmansiz INT_MAX, @property -1
+    struct Match { bool imp; int spec; int order; const Decl* d; int layer; };
     std::vector<const StyleSheet*> sheetOf_;   // dugumun ait oldugu agacin stil sayfasi
     std::unordered_map<const Node*, std::shared_ptr<const StyleSheet>> shadowSheets_;
 
@@ -1563,7 +1576,7 @@ private:
             if (c->kind != Node::Elem) continue;
             if (c->name == L"style") {
                 const std::wstring* m = c->Attr(L"media");
-                if (!m || MediaMatches(*m, sh_.vw, sh_.vh)) { css += TextContent(c); css += L"\n"; }
+                if (!m || MediaMatches(*m, sh_.vw, sh_.vh)) { css += StyleText(c); css += L"\n"; }
                 continue;
             }
             if (c->name == L"script" || c->name == L"template") continue;
@@ -1600,6 +1613,7 @@ private:
             const StyleSheet* hostSheet = k->shadow ? &ShadowSheet(k->shadow.get()) : nullptr;
             const StyleSheet* slotSheet = (slotRoot && k->parent != n) ? &ShadowSheet(slotRoot) : nullptr;
             Compute(k, s, ps, sh, hostSheet, slotSheet, slotSheet ? n : nullptr);
+            if (depth == 0 && k->name == L"html") t_rootFs = s.fontSize > 0 ? s.fontSize : 16.f;
             out_[size_t(k->id)] = std::move(s);
             if (k->shadow && k->shadow->id >= 0 && size_t(k->shadow->id) < out_.size()) out_[size_t(k->shadow->id)] = out_[size_t(k->id)];
             if (out_[size_t(k->id)].display != Style::None) Walk(k, depth + 1);
@@ -1608,7 +1622,8 @@ private:
 
     static void Push(const Rule& r, std::vector<Match>* ms, int bias) {
         auto& dst = ms[r.sel.pseudo < 3 ? r.sel.pseudo : 0];
-        for (auto& d : *r.decls) dst.push_back({d.important, r.sel.spec + bias, r.order, &d});
+        int lr = r.layer == 0 ? INT_MAX : r.layer;
+        for (auto& d : *r.decls) dst.push_back({d.important, r.sel.spec + bias, r.order, &d, lr});
     }
 
     void Collect(const StyleSheet& sh, const std::vector<int>* v, const Node* n, std::vector<Match>* ms) {
@@ -1628,6 +1643,8 @@ private:
     static void Sort(std::vector<Match>& ms) {
         std::stable_sort(ms.begin(), ms.end(), [](const Match& a, const Match& b) {
             if (a.imp != b.imp) return !a.imp;
+            // @layer: normal bildirimlerde sonraki katman (ve katmansiz) kazanir; !important'ta tersi
+            if (a.layer != b.layer) return a.imp ? a.layer > b.layer : a.layer < b.layer;
             if (a.spec != b.spec) return a.spec < b.spec;
             return a.order < b.order;
         });
@@ -1687,7 +1704,7 @@ private:
             for (auto& d : inl) {
                 if (!sh_.pageBase.empty() && d.value.find(L"url(") != std::wstring::npos) d.value = ResolveCssUrls(d.value, sh_.pageBase);
             }
-            for (auto& d : inl) ms[0].push_back({d.important, 10000000, INT_MAX, &d});
+            for (auto& d : inl) ms[0].push_back({d.important, 10000000, INT_MAX, &d, INT_MAX});
         }
         if (!ms[0].empty()) {
             Sort(ms[0]);
@@ -1942,6 +1959,7 @@ std::vector<Style> ComputeStyles(const Document& doc, const StyleSheet& sheet, b
 
 std::vector<Style> ComputeStyles(const Document& doc, const StyleSheet& sheet, const StyleContext& ctx) {
     t_vw = ctx.vw > 0 ? ctx.vw : 1280.f;
+    t_rootFs = kRootFs;
     t_vh = ctx.vh > 0 ? ctx.vh : 800.f;
     std::vector<Style> out(size_t(doc.count) + 1);
     Computer c(doc, sheet, out, ctx.scripting);

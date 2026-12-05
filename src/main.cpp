@@ -15,6 +15,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <deque>
+#include <exception>
 #include <functional>
 #include <map>
 #include <mutex>
@@ -35,9 +36,14 @@
 #include "util.h"
 #include "svg.h"
 #include "youtube.h"
+#include "updater.h"
+#include "version.h"
 #include <shellapi.h>
 #include <dwmapi.h>
 #pragma comment(lib, "dwmapi.lib")
+#include <dbghelp.h>
+#pragma comment(lib, "dbghelp.lib")
+#pragma comment(lib, "advapi32.lib")
 #include <psapi.h>
 #include "view.h"
 #include "i18n.h"
@@ -186,6 +192,8 @@ struct PageHost : js::Host {
     std::wstring Resolve(const std::wstring& rel) override;
     void ViewportSize(double& w, double& h) override;
     bool NodeRect(const Node* n, double& x, double& y, double& w, double& h) override { return PageNodeRect(page, n, x, y, w, h); }
+    const Style* NodeStyle(const Node* n) override;
+    bool NodeRectNoLayout(const Node* n, double& x, double& y, double& w, double& h) override;
     void SetUrlNoNav(const std::wstring& url) override { PageSetUrl(page, url); }
     void HistoryGo(int d) override;
     void RequestScript(Node* n, const std::wstring& url) override { PageRequestScript(page, n, url); }
@@ -195,6 +203,7 @@ struct PageHost : js::Host {
     bool OverMemory() override;
     bool YouTubeStreamAllowed() override;
     std::function<void(int, int, std::shared_ptr<std::vector<uint8_t>>)> VideoSink(const Node* n) override;
+    bool RunAsync(std::function<void()> work, std::function<void()> done) override;
 };
 
 // Bir sekmenin sayfasi. Her sayfanin kendi is parcacigi vardir (yukleyici is parcacigi yukleme
@@ -225,12 +234,18 @@ struct PageState {
     float styleW = 0;                                // stillerin hesaplandigi gorunur alan genisligi
     std::wstring source;                             // * sunucudan gelen ozgun HTML (dokum icin)
     bool ytLite = false;                             // * merOS YouTube gorunumu
+    bool ytHybrid = false;                           // YouTube'un kendi arayuzu + merOS yerel oynaticisi
     bool needRestyle = false;                        // arka plandayken CSS/resim geldi
     bool activated = false;                          // ilk kez on plana alindi (load olaylari calisti)
     bool styleQueued = false;                        // stil yeniden hesaplamasi bekliyor (kisitlamali)
     double styleDue = 0;
     bool layoutQueued = false;                       // yeniden yerlesim bekliyor
     std::shared_ptr<const PageLayout> layout;        // sekmenin son yerlesimi
+    bool layoutStale = false;                        // (kullanilmiyor) eski uyumluluk
+    // getBoundingClientRect hizli yol: dugum kimligi -> Box isaretcisi (yerlesim degisince yeniden kurulur)
+    const PageLayout* boxIdxOf = nullptr;
+    std::unordered_map<int, size_t> boxIdx;
+    double lastCompStyleMs = -1e9;                   // getComputedStyle icin son stil hesabi (kisitlama)
     int tabUid = 0;                                  // *
     std::shared_ptr<std::atomic<int>> token;         // * iptal belirteci (sekmenin gezinme kimligi)
     bool Alive() const { return token && token->load() == id; }
@@ -400,6 +415,28 @@ std::function<void(int, int, std::shared_ptr<std::vector<uint8_t>>)> PageHost::V
 
 // Surec ozel bellegi fiziksel bellegin yarisini (en fazla 4 GB) asarsa calisan betik durdurulur.
 // Boylece tek bir sekmenin bellek patlamasi tum bilgisayari ya da diger sekmeleri bogamaz.
+// fetch / XHR: ag istegi arka plan is parcaciginda; sonuc sekmenin is parcacigina gorev olarak doner.
+// Sekme kapandiysa ya da yeni sayfaya gecildiyse (kimlik bulunamaz) sonuc sessizce atilir.
+std::atomic<int> g_asyncNetInFlight{0};
+void AfterJs(PageState& p);
+bool PageHost::RunAsync(std::function<void()> work, std::function<void()> done) {
+    if (!page || g_shuttingDown) return false;
+    if (g_asyncNetInFlight.load() > 64) return false;   // asiri yuk: eszamanli yola dus
+    int id = page->id;
+    js::Runtime* rt0 = page->rt.get();
+    g_asyncNetInFlight++;
+    RunThread([id, rt0, work, done]() {
+        try { work(); } catch (...) {}
+        g_asyncNetInFlight--;
+        PostPageId(id, [rt0, done](PageState& p) {
+            if (!p.rt || p.rt.get() != rt0) return;   // sayfa yenilendiyse yanit atilir
+            done();   // Runtime::RunHostTask icinde (js_dom.cpp)
+            AfterJs(p);
+        });
+    });
+    return true;
+}
+
 bool PageHost::OverMemory() {
     static ULONGLONG limit = []() {
         MEMORYSTATUSEX ms{sizeof(ms)};
@@ -417,6 +454,8 @@ bool PageHost::OverMemory() {
 bool PageHost::YouTubeStreamAllowed() {
     if (!page) return false;
     if (page->ytLite) return true;
+    // hibrit: YouTube'un kendi sayfasinda yalnizca bizim ekledigimiz oynatici (adres hala youtube.com)
+    if (page->ytHybrid && IsYouTubeUrl(page->url)) return true;
     wchar_t v[8];
     return !page->fileDir.empty() && GetEnvironmentVariableW(L"MEROS_YT_API", v, 8) > 0;
 }
@@ -448,15 +487,6 @@ struct Job {
 
 // ---------------- Dahili sayfalar ----------------
 
-const wchar_t* kPageCss =
-    L"<style>body{margin:0;background:#f3f5fa;color:#1c2333;font-family:'Segoe UI',sans-serif}"
-    L".w{max-width:780px;margin:52px auto;padding:0 28px}h1{font-size:38px;font-weight:600;margin:0 0 6px}"
-    L".alt{color:#5c6577;margin:0 0 26px;font-size:15px}.k{background:#fff;border:1px solid #dde2ec;padding:16px 22px;margin:0 0 14px}"
-    L".k h3{margin:0 0 8px;font-size:17px}a{color:#2453cf;text-decoration:none}.u{color:#b42318}"
-    L"code{background:#e8ecf4;padding:1px 4px}.kucuk{color:#7a8294;font-size:13px}"
-    L".ara{display:flex;gap:8px;margin:0 0 22px}.ara input[name=q]{flex:1}"
-    L".izgara{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}.izgara a{display:block;background:#fff;border:1px solid #dde2ec;padding:10px 12px}</style>";
-
 std::wstring HomePage() {
     return i18n::GetHomePageHtml();
 }
@@ -466,13 +496,132 @@ std::wstring EnginePage() {
 }
 
 std::wstring MessagePage(const std::wstring& title, const std::wstring& msg, const std::wstring& url, const std::wstring& extra = L"") {
-    return std::wstring(L"<html><head><title>") + HtmlEscape(title) + L"</title>" + kPageCss +
-           L"</head><body><div class=w><h1 class=u>" + HtmlEscape(title) + L"</h1><p class=alt>" + HtmlEscape(msg) +
-           L"</p><div class=k><p class=kucuk>" + HtmlEscape(url) + L"</p>" + extra + L"</div></div></body></html>";
+    return std::wstring(L"<html><head><title>") + HtmlEscape(title) + L"</title>" + i18n::PageCss() +
+           L"</head><body><div class=w><div class=hata>!</div><h1>" + HtmlEscape(title) + L"</h1><p class=alt>" + HtmlEscape(msg) +
+           L"</p><div class=kart style='margin:0'><p class=u>" + HtmlEscape(url) + L"</p>" + extra + L"</div></div></body></html>";
+}
+
+// ---------------- about:update (Chrome'daki "Hakkinda" sayfasi gibi) ----------------
+static std::wstring MB(uint64_t b) { wchar_t s[32]; swprintf(s, 32, L"%.1f MB", double(b) / (1024.0 * 1024.0)); return s; }
+static std::wstring NotesHtml(const std::wstring& md) {
+    // kucuk markdown: # baslik, - madde, **kalin**; geri kalan duz metin (HTML kacisli)
+    std::wstring out, line;
+    bool inList = false;
+    auto inl = [](std::wstring t) {
+        std::wstring e = HtmlEscape(t), r;
+        bool b = false;
+        for (size_t i = 0; i < e.size(); i++) {
+            if (e[i] == L'*' && i + 1 < e.size() && e[i + 1] == L'*') { r += b ? L"</b>" : L"<b>"; b = !b; i++; }
+            else r += e[i];
+        }
+        if (b) r += L"</b>";
+        return r;
+    };
+    auto flush = [&](const std::wstring& l0) {
+        std::wstring l = Trim(l0);
+        bool item = StartsWith(l, L"- ") || StartsWith(l, L"* ");
+        if (item && !inList) { out += L"<ul>"; inList = true; }
+        if (!item && inList) { out += L"</ul>"; inList = false; }
+        if (l.empty()) return;
+        if (item) out += L"<li>" + inl(l.substr(2)) + L"</li>";
+        else if (l[0] == L'#') { size_t k = l.find_first_not_of(L'#'); out += L"<h3>" + inl(Trim(l.substr(k == std::wstring::npos ? l.size() : k))) + L"</h3>"; }
+        else out += L"<p>" + inl(l) + L"</p>";
+    };
+    for (wchar_t c : md.substr(0, 20000)) { if (c == L'\n') { flush(line); line.clear(); } else if (c != L'\r') line += c; }
+    flush(line);
+    if (inList) out += L"</ul>";
+    return out;
+}
+
+std::wstring UpdatePage(const std::wstring& query) {
+    auto TT = [](const wchar_t* a, const wchar_t* b) { return std::wstring(T(a, b)); };
+    using namespace upd;
+    if (query.find(L"check") != std::wstring::npos) CheckAsync(false);
+    else if (query.find(L"install") != std::wstring::npos) InstallAsync();
+    else if (query.find(L"restart") != std::wstring::npos) {
+        PostUi([]() { if (upd::Restart()) PostMessageW(g_frame, WM_CLOSE, 0, 0); });
+    }
+    Status s = Get();
+    // ilk ziyaret ya da 10 dakikadan eski sonuc: kendiliginden denetle
+    if (query.empty() && (s.state == State::Idle || ((s.state == State::UpToDate || s.state == State::Error) && double(GetTickCount64()) - s.checkedAt > 600000))) {
+        CheckAsync(false);
+        s = Get();
+    }
+    bool live = s.state == State::Checking || s.state == State::Downloading;
+    std::wstring css =
+        L"<style>body{margin:0;background:#0f1117;color:#e8eaf0;font-family:'Segoe UI',sans-serif}"
+        L".u{max-width:720px;margin:0 auto;padding:56px 28px}"
+        L".bas{display:flex;align-items:center;gap:18px;margin-bottom:28px}"
+        L".logo{width:64px;height:64px;border-radius:16px;background:linear-gradient(135deg,#5b6cff,#a855f7);display:flex;align-items:center;justify-content:center;font-size:34px;font-weight:700;color:#fff}"
+        L"h1{font-size:28px;margin:0;font-weight:600}.alt{color:#9aa1ad;margin:4px 0 0}"
+        L".kart{background:#181b23;border:1px solid #262a35;border-radius:14px;padding:22px 24px;margin-top:16px}"
+        L".dur{display:flex;align-items:center;gap:14px;font-size:17px}.ik{width:34px;height:34px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:19px;flex:none}"
+        L".ok{background:#123522;color:#4ade80}.yeni{background:#1d2a55;color:#8ea6ff}.uyari{background:#3a2a12;color:#fbbf24}.bekle{background:#262a35;color:#cbd5e1}"
+        L".dugme{display:inline-block;background:#5b6cff;color:#fff;text-decoration:none;padding:10px 22px;border-radius:22px;font-weight:600;margin-top:16px}"
+        L".ikinci{display:inline-block;color:#8ea6ff;text-decoration:none;padding:10px 12px;margin-top:16px}"
+        L".cubuk{height:8px;background:#262a35;border-radius:4px;margin-top:16px;overflow:hidden}.dolu{height:8px;background:#5b6cff;border-radius:4px}"
+        L".not{color:#cbd5e1;font-size:14px;line-height:1.55}.not h3{font-size:15px;margin:14px 0 6px;color:#e8eaf0}.not ul{margin:6px 0;padding-left:22px}"
+        L".kucuk{color:#7b8291;font-size:13px;margin-top:10px}</style>";
+    std::wstring h = L"<html><head><title>" + TT(L"merOS Shield Hakkında", L"About merOS Shield") + L"</title>";
+    if (live) h += L"<meta http-equiv=refresh content=\"1;url=about:update\">";
+    h += css + L"</head><body><div class=u><div class=bas><div class=logo>M</div><div><h1>merOS Shield</h1><p class=alt>" +
+         TT(L"Sürüm ", L"Version ") + HtmlEscape(s.current) + L" (64 bit) · MerEngine + merJS</p></div></div><div class=kart>";
+    auto row = [&](const wchar_t* cls, const wchar_t* icon, const std::wstring& text) {
+        h += std::wstring(L"<div class=dur><div class='ik ") + cls + L"'>" + icon + L"</div><div>" + text + L"</div></div>";
+    };
+    switch (s.state) {
+    case State::Idle:
+    case State::Checking:
+        row(L"bekle", L"⟳", TT(L"Güncellemeler denetleniyor…", L"Checking for updates…"));
+        break;
+    case State::UpToDate:
+        row(L"ok", L"✓", TT(L"merOS Shield güncel", L"merOS Shield is up to date"));
+        h += L"<div class=kucuk>" + TT(L"Son sürüm: ", L"Latest release: ") + HtmlEscape(s.latest.empty() ? s.current : s.latest) + L"</div>";
+        h += L"<a class=ikinci href='about:update?check'>" + TT(L"Tekrar denetle", L"Check again") + L"</a>";
+        break;
+    case State::Available:
+        row(L"yeni", L"↑", std::wstring(TT(L"Yeni sürüm hazır: ", L"Update available: ")) + L"<b>" + HtmlEscape(s.latest) + L"</b>" +
+            (s.published.empty() ? L"" : L" <span class=alt>· " + HtmlEscape(s.published) + L"</span>"));
+        if (s.error.empty()) {
+            h += L"<a class=dugme href='about:update?install'>" + TT(L"Şimdi güncelle", L"Update now") + L"</a>";
+            if (s.assetSize) h += L"<span class=kucuk style='margin-left:12px'>" + HtmlEscape(s.assetName) + L" · " + MB(s.assetSize) + L"</span>";
+        } else h += L"<div class=kucuk>" + HtmlEscape(s.error) + L"</div>";
+        if (!s.releaseUrl.empty()) h += L"<a class=ikinci href='" + HtmlEscape(s.releaseUrl) + L"'>" + TT(L"Sürüm sayfası", L"Release page") + L"</a>";
+        break;
+    case State::Downloading: {
+        int pct = s.total ? int(std::min<uint64_t>(100, s.got * 100 / s.total)) : 0;
+        row(L"yeni", L"↓", std::wstring(TT(L"Güncelleme indiriliyor… ", L"Downloading update… ")) + (s.total ? std::to_wstring(pct) + L"%" : L""));
+        h += L"<div class=cubuk><div class=dolu style='width:" + std::to_wstring(s.total ? pct : 8) + L"%'></div></div>";
+        h += L"<div class=kucuk>" + MB(s.got) + (s.total ? L" / " + MB(s.total) : L"") + L"</div>";
+        break;
+    }
+    case State::Ready:
+        row(L"ok", L"✓", TT(L"Güncelleme yüklendi. Bitirmek için merOS Shield'ı yeniden başlatın.", L"Update installed. Relaunch merOS Shield to finish."));
+        h += L"<a class=dugme href='about:update?restart'>" + TT(L"Yeniden başlat", L"Relaunch") + L"</a>";
+        break;
+    case State::Error:
+        row(L"uyari", L"!", TT(L"Güncelleme denetlenemedi", L"Couldn't check for updates"));
+        h += L"<div class=kucuk>" + HtmlEscape(s.error) + L"</div>";
+        h += L"<a class=ikinci href='about:update?check'>" + TT(L"Tekrar dene", L"Try again") + L"</a>";
+        break;
+    }
+    h += L"</div>";
+    if ((s.state == State::Available || s.state == State::Downloading || s.state == State::Ready) && !s.notes.empty())
+        h += std::wstring(L"<div class=kart><div class=alt style='margin:0 0 6px'>") + TT(L"Bu sürümde yenilikler", L"What's new") +
+             (s.releaseName.empty() ? L"" : L" — " + HtmlEscape(s.releaseName)) + L"</div><div class=not>" + NotesHtml(s.notes) + L"</div></div>";
+    h += std::wstring(L"<div class=kucuk style='margin-top:22px'>") + TT(L"Güncellemeler GitHub Releases'tan alınır: ", L"Updates come from GitHub Releases: ") +
+         L"<a style='color:#8ea6ff' href='https://github.com/" + HtmlEscape(s.repo) + L"/releases'>github.com/" + HtmlEscape(s.repo) + L"</a>. " +
+         TT(L"İndirilen dosya GitHub'daki SHA-256 özetiyle doğrulanır.", L"The download is verified against GitHub's SHA-256 digest.") + L"</div>";
+    h += L"</div></body></html>";
+    return h;
 }
 
 std::wstring InternalPage(const std::wstring& url) {
     std::wstring p = ToLower(url);
+    if (StartsWith(p, L"about:update") || StartsWith(p, L"about:guncelle")) {
+        size_t q = p.find(L'?');
+        return UpdatePage(q == std::wstring::npos ? L"" : p.substr(q + 1));
+    }
     if (StartsWith(p, L"about:lang")) {
         if (p.find(L"tr") != std::wstring::npos) {
             i18n::SetCurrentLanguage(i18n::Language::Turkish);
@@ -492,8 +641,8 @@ std::wstring InternalPage(const std::wstring& url) {
                                      L"Now: <b>lightweight merOS view</b>. YouTube pages are drawn by merOS from their data; videos play in the page with merOS's own player (H.264/AAC, up to 1080p).")
                                  : T(L"Şu an: <b>YouTube'un kendi arayüzü</b>. Site kendi JavaScript'iyle çalıştırılır (deneysel).",
                                      L"Now: <b>YouTube's own interface</b>. The site runs with its own JavaScript (experimental).");
-        return std::wstring(L"<html><head><title>YouTube</title>") + kPageCss + L"</head><body><div class=w><h1>YouTube</h1><p class=alt>" + body +
-               L"</p><div class=k><p><a href='about:youtube?ac'>" + T(L"Hafif görünümü aç", L"Use lightweight view") +
+        return std::wstring(L"<html><head><title>YouTube</title>") + i18n::PageCss() + L"</head><body><div class=w><h1>YouTube</h1><p class=alt>" + body +
+               L"</p><div class=kart style='margin:0'><p><a href='about:youtube?ac'>" + T(L"Hafif görünümü aç", L"Use lightweight view") +
                L"</a> · <a href='about:youtube?kapat'>" + T(L"Kendi arayüzünü kullan", L"Use YouTube's own interface") +
                L"</a></p><p><a href='https://www.youtube.com/'>youtube.com</a></p></div></div></body></html>";
     }
@@ -536,7 +685,7 @@ void BuildSheet(PageState& p, StyleSheet& sheet, std::vector<std::wstring>* miss
         if (n->kind == Node::Elem) {
             if (n->name == L"style") {
                 const std::wstring* m = n->Attr(L"media");
-                if (!m || MediaMatches(*m, vw, vh)) sheet.Add(TextContent(n), p.base);
+                if (!m || MediaMatches(*m, vw, vh)) sheet.Add(StyleText(n), p.base);
                 continue;
             }
             if (n->name == L"link") {
@@ -658,8 +807,14 @@ bool LoadPage(const Job& job, PageState* p) {
         }
     }
 
-    p->doc = ParseHTML(html);
     if (!p->internal) p->source = html;
+    // YouTube'un kendi arayuzu: video alanina motorun yerel oynaticisini yerlestiren betik
+    p->ytHybrid = false;
+    if (!p->internal && !p->ytLite && job.js && IsYouTubeUrl(p->url)) {
+        html += L"<script>" + YouTubeHybridScript(i18n::GetCurrentLanguage() == i18n::Language::Turkish) + L"</script>";
+        p->ytHybrid = true;
+    }
+    p->doc = ParseHTML(html);
     Document& doc = *p->doc;
     if (!doc.baseHref.empty() && !p->internal) {
         Url bu = ParseUrl(ResolveUrl(p->base, doc.baseHref));
@@ -673,8 +828,9 @@ bool LoadPage(const Job& job, PageState* p) {
         p->fileDir = fu.substr(0, fu.rfind(L'/') + 1);
     }
     p->images->base = p->base;
-    // dahili sayfalarda yalnizca kendi betiklerimiz calisir (about:motor)
-    p->js = job.js;
+    // dahili sayfalarda yalnizca kendi betiklerimiz calisir (about:engine): hata sayfalari ve
+    // satir ici HTML'ler (orn. kaynak gorunumu) hicbir zaman betik calistirmaz
+    p->js = job.js && (!p->internal || ToLower(p->url) == L"about:motor" || ToLower(p->url) == L"about:engine");
 
     // Betikleri ve CSS'i topla (belge sirasiyla)
     std::vector<Node*> scripts;
@@ -822,7 +978,10 @@ bool LoadPage(const Job& job, PageState* p) {
                         while (!t.empty() && (t[0] == L'\'' || t[0] == L'"')) t.erase(0, 1);
                         while (!t.empty() && (t.back() == L'\'' || t.back() == L'"')) t.pop_back();
                         Url ru = ParseUrl(ResolveUrl(p->base, t));
-                        if (ru.ok && (ru.scheme == L"https" || (ru.scheme == L"http" && !p->secure)) && (p->localOrigin || !IsPrivateOrLocalHost(ru.host))) {
+                        if (p->internal && ToLower(t) == L"about:update") {
+                            p->refreshUrl = L"about:update";   // guncelleme sayfasi: ilerleme yenilemesi
+                            p->refreshDelay = d;
+                        } else if (ru.ok && (ru.scheme == L"https" || (ru.scheme == L"http" && !p->secure)) && (p->localOrigin || !IsPrivateOrLocalHost(ru.host))) {
                             p->refreshUrl = ru.ToString();
                             p->refreshDelay = d;
                         }
@@ -941,6 +1100,7 @@ void PostFocus(PageState& p, int nodeId) {
 // Yerlesimi hesaplar ve arayuze yayimlar (degismez kopya; arayuz eskisini cizmeye devam edebilir)
 void DoLayout(PageState& p) {
     p.layoutQueued = false;
+    p.layoutStale = false;
     std::shared_ptr<DWriteMeasurer> tm = g_measurer;
     if (!p.doc || !tm) return;
     float vw = p.viewW, vh = p.viewH;
@@ -998,6 +1158,8 @@ void Restyle(PageState& p, bool fetchMissing) {
                 PostPageId(id, [u, text](PageState& p) {
                     p.cssCache[u] = text;
                     p.cssPending.erase(u);
+                    // JS ile eklenen <link>: CSS geldi -> 'load' (loadCSS / onload="this.media='all'" kaliplari)
+                    if (p.rt && p.ready) { p.rt->FireLinkLoads(&u); AfterJs(p); }
                     if (p.active) RequestRestyle(p, 30);
                     else p.needRestyle = true;
                 });
@@ -1340,7 +1502,7 @@ void PageLinkHref(PageState& p, const std::wstring& href, bool ctrl, bool shift)
     if (StartsWith(ToLower(h), L"meros-yt-play:")) {
         // Yalnizca merOS YouTube gorunumunun kendi "oynat" dugmesi; hedef her zaman youtube.com/watch
         std::wstring target;
-        if (p.ytLite && YouTubeExternalTarget(h, target))
+        if ((p.ytLite || p.ytHybrid) && YouTubeExternalTarget(h, target))
             PostUi([target]() { ShellExecuteW(g_frame, L"open", target.c_str(), nullptr, nullptr, SW_SHOWNORMAL); });
         return;
     }
@@ -1499,9 +1661,36 @@ void PageKey(PageState& p, UINT vk, const std::wstring& clip) {
 }
 
 // getBoundingClientRect: sekmenin kendi son yerlesiminden
+// Dugumun kutusu mevcut yerlesimden (yeniden yerlesim yapmadan). Box isaretcisi indeksle O(1).
+static bool NodeRectFromLayout(PageState* p, const Node* n, double& x, double& y, double& w, double& h) {
+    if (!p->layout) return false;
+    const PageLayout* L = p->layout.get();
+    if (p->boxIdxOf != L) {
+        p->boxIdx.clear();
+        for (size_t i = 0; i < L->items.size(); i++) {
+            const DisplayItem& d = L->items[i];
+            if (d.kind == DisplayItem::Box && d.node >= 0) p->boxIdx.emplace(d.node, i);
+        }
+        p->boxIdxOf = L;
+    }
+    auto it = p->boxIdx.find(n->id);
+    if (it != p->boxIdx.end() && it->second < L->items.size()) {
+        const DisplayItem& d = L->items[it->second];
+        x = d.x; y = d.y - p->scrollY.load(); w = d.w; h = d.h;
+        return true;
+    }
+    return false;
+}
+
+// getComputedStyle icin: yerlesimi zorlamadan (eski olabilir) kutu
+bool PageNodeRectNoLayout(PageState* p, const Node* n, double& x, double& y, double& w, double& h) {
+    if (!p || !n) return false;
+    return NodeRectFromLayout(p, n, x, y, w, h);
+}
+
 bool PageNodeRect(PageState* p, const Node* n, double& x, double& y, double& w, double& h) {
     if (!p || !n) return false;
-    if ((!p->layout || (p->rt && p->rt->dirty)) && p->doc && g_measurer) {
+    if ((!p->layout || p->layoutStale || (p->rt && p->rt->dirty)) && p->doc && g_measurer) {
         StyleSheet sheet;
         float vw = p->viewW.load(), vh = p->viewH.load();
         BuildSheet(*p, sheet, nullptr, vw, vh);
@@ -1509,8 +1698,11 @@ bool PageNodeRect(PageState* p, const Node* n, double& x, double& y, double& w, 
         p->styleW = vw;
         if (p->rt) p->rt->dirty = false;
         DoLayout(*p);
+        p->layoutStale = false;
     }
     if (!p->layout) return false;
+    // blok kutusu varsa dogrudan onu kullan (kenarlik kutusu); alt agac taranmaz
+    if (NodeRectFromLayout(p, n, x, y, w, h)) return true;
     std::unordered_set<int> ids;
     std::vector<const Node*> st{n};
     while (!st.empty() && ids.size() < 200000) {
@@ -1521,7 +1713,7 @@ bool PageNodeRect(PageState* p, const Node* n, double& x, double& y, double& w, 
     }
     float x0 = 1e9f, y0 = 1e9f, x1 = -1e9f, y1 = -1e9f;
     for (const auto& d : p->layout->items) {
-        if (d.node < 0 || !ids.count(d.node)) continue;
+        if (d.node < 0 || !ids.count(d.node) || d.kind == DisplayItem::Box) continue;
         x0 = std::min(x0, d.x); y0 = std::min(y0, d.y);
         x1 = std::max(x1, d.x + d.w); y1 = std::max(y1, d.y + d.h);
     }
@@ -1537,6 +1729,33 @@ bool PageNodeRect(PageState* p, const Node* n, double& x, double& y, double& w, 
     w = x1 - x0;
     h = y1 - y0;
     return true;
+}
+
+bool PageHost::NodeRectNoLayout(const Node* n, double& x, double& y, double& w, double& h) { return PageNodeRectNoLayout(page, n, x, y, w, h); }
+
+// getComputedStyle: gerekirse yeniden stil hesapla, dugumun hesaplanmis stili
+const Style* PageHost::NodeStyle(const Node* n) {
+    PageState* p = page;
+    if (!p || !n || !p->doc || n->id < 0) return nullptr;
+    // Tam stil hesabi pahali: sayfalar (YouTube) getComputedStyle'i dongude binlerce kez cagirir.
+    // Yalnizca stil yoksa ya da sayfa degistiyse ve son hesaptan 400 ms gectiyse yeniden hesapla;
+    // aksi halde son hesaplanan stil (biraz eski olabilir). 'dirty' bayragina dokunulmaz: olagan
+    // yeniden stil/yerlesim/cizim akisi aynen calisir.
+    double now = NowMs();
+    bool need = p->styles.empty() || size_t(n->id) >= p->styles.size();
+    if (need || (p->rt && p->rt->dirty)) {
+        if (now - p->lastCompStyleMs > 400) {
+            StyleSheet sheet;
+            float vw = p->viewW.load(), vh = p->viewH.load();
+            BuildSheet(*p, sheet, nullptr, vw, vh);
+            p->styles = ComputeStyles(*p->doc, sheet, MakeCtx(*p, vw, vh));
+            p->styleW = vw;
+            p->byId.clear();
+            p->lastCompStyleMs = NowMs();
+        }
+    }
+    if (size_t(n->id) >= p->styles.size()) return nullptr;
+    return &p->styles[size_t(n->id)];
 }
 
 void PageSetUrl(PageState* p, const std::wstring& url) {
@@ -2272,14 +2491,36 @@ static bool FontExists(const wchar_t* face) {
     return found;
 }
 
-// ---------------- Direct2D merOS Shield Cyber-Slate Chrome Yardimcilari ----------------
+// ---------------- merOS cercevesi: tema, Direct2D yardimcilari, ikonlar ----------------
+// Tasarim dili Android surumuyle ortaktir: kalkan-m logosu, mavi-mor vurgu, yuvarlak "hap" ogeler,
+// adres satirinin altinda sekme seridi. Tema Windows'un uygulama temasini (acik/koyu) izler.
+
+struct ChromeTheme {
+    uint32_t bg, surface, line, text, muted, icon, hover, press, accent, accentSoft, ok, warn, danger, consoleBg, consoleText, hangBg, hangText;
+};
+const ChromeTheme kLightTheme = {0xEEF1F7, 0xFFFFFF, 0xD9DEE8, 0x171A21, 0x667085, 0x2F3440, 0xE2E6EF, 0xD3D9E6,
+                                 0x3550F0, 0xE3E9FF, 0x12A150, 0xB54708, 0xD92D20, 0xF8F9FC, 0x1F2430, 0xFFF4E5, 0x7A2E0E};
+const ChromeTheme kDarkTheme = {0x14161C, 0x1F222A, 0x2C303A, 0xE8EAF0, 0x98A0AE, 0xD4D7DE, 0x2A2E37, 0x343945,
+                                0x8EA6FF, 0x242E52, 0x3CCB7F, 0xF5A524, 0xF97066, 0x101216, 0xD4D7DE, 0x3A2612, 0xFCD9B4};
+bool g_darkUi = false;
+ChromeTheme g_th = kLightTheme;
+HBRUSH g_brHang = nullptr;
+COLORREF Cr(uint32_t rgb) { return RGB((rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255); }
+
+bool SystemPrefersDark() {
+    DWORD v = 1, sz = sizeof(v);
+    if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", L"AppsUseLightTheme",
+                     RRF_RT_REG_DWORD, nullptr, &v, &sz) != ERROR_SUCCESS)
+        return false;
+    return v == 0;
+}
 
 ID2D1Factory* g_chromeD2D = nullptr;
 IDWriteFactory* g_chromeDW = nullptr;
 ID2D1DCRenderTarget* g_chromeRT = nullptr;
 ID2D1StrokeStyle* g_roundStroke = nullptr;
 HWND g_menuBtn = nullptr;
-enum { ID_MENU = 199 };
+enum { ID_CONSOLE_BTN = 198, ID_MENU = 199 };
 
 bool EnsureChromeD2D() {
     if (!g_chromeD2D) {
@@ -2289,16 +2530,13 @@ bool EnsureChromeD2D() {
         if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), reinterpret_cast<IUnknown**>(&g_chromeDW)))) return false;
     }
     if (!g_roundStroke && g_chromeD2D) {
-        D2D1_STROKE_STYLE_PROPERTIES ssp = D2D1::StrokeStyleProperties(
-            D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND,
-            D2D1_LINE_JOIN_ROUND, 10.0f, D2D1_DASH_STYLE_SOLID, 0.0f);
+        D2D1_STROKE_STYLE_PROPERTIES ssp = D2D1::StrokeStyleProperties(D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND,
+                                                                       D2D1_LINE_JOIN_ROUND, 10.0f, D2D1_DASH_STYLE_SOLID, 0.0f);
         g_chromeD2D->CreateStrokeStyle(ssp, nullptr, 0, &g_roundStroke);
     }
     if (!g_chromeRT && g_chromeD2D) {
-        D2D1_RENDER_TARGET_PROPERTIES rtp = D2D1::RenderTargetProperties(
-            D2D1_RENDER_TARGET_TYPE_DEFAULT,
-            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE),
-            96.0f, 96.0f);
+        D2D1_RENDER_TARGET_PROPERTIES rtp = D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_DEFAULT,
+                                                                         D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE), 96.0f, 96.0f);
         if (FAILED(g_chromeD2D->CreateDCRenderTarget(&rtp, &g_chromeRT))) return false;
     }
     return g_chromeRT != nullptr;
@@ -2317,8 +2555,7 @@ D2D1_COLOR_F D2DCol(uint32_t rgb, float a = 1.0f) {
 }
 
 void DrawD2DText(ID2D1RenderTarget* rt, const std::wstring& txt, const D2D1_RECT_F& r, float pxSize, D2D1_COLOR_F col,
-                 DWRITE_FONT_WEIGHT weight = DWRITE_FONT_WEIGHT_NORMAL,
-                 DWRITE_TEXT_ALIGNMENT align = DWRITE_TEXT_ALIGNMENT_LEADING,
+                 DWRITE_FONT_WEIGHT weight = DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT align = DWRITE_TEXT_ALIGNMENT_LEADING,
                  bool trimEllipsis = true, const wchar_t* family = L"Segoe UI") {
     if (txt.empty() || !g_chromeDW || r.right <= r.left) return;
     IDWriteTextFormat* fmt = nullptr;
@@ -2340,69 +2577,160 @@ void DrawD2DText(ID2D1RenderTarget* rt, const std::wstring& txt, const D2D1_RECT
     fmt->Release();
 }
 
-void DrawBrandOrbD2D(ID2D1RenderTarget* rt, float cx, float cy, float rad) {
-    // merOS Shield ozgun Siber-Mavi / Turkuaz / Zumrut Kalkan amblemi
-    D2D1_GRADIENT_STOP stops[3] = {
-        {0.0f, D2DCol(0x0EA5E9)},
-        {0.55f, D2DCol(0x2563EB)},
-        {1.0f, D2DCol(0x10B981)}
+// Kisa omurlu D2D firca
+struct D2Brush {
+    ID2D1SolidColorBrush* b = nullptr;
+    D2Brush(ID2D1RenderTarget* rt, uint32_t c, float a = 1.f) { rt->CreateSolidColorBrush(D2DCol(c, a), &b); }
+    ~D2Brush() { if (b) b->Release(); }
+    D2Brush(const D2Brush&) = delete;
+    D2Brush& operator=(const D2Brush&) = delete;
+};
+
+void FillRR(ID2D1RenderTarget* rt, const D2D1_RECT_F& r, float rad, uint32_t c, float a = 1.f) {
+    D2Brush b(rt, c, a);
+    if (b.b) rt->FillRoundedRectangle(D2D1::RoundedRect(r, rad, rad), b.b);
+}
+void StrokeRR(ID2D1RenderTarget* rt, const D2D1_RECT_F& r, float rad, uint32_t c, float w, float a = 1.f) {
+    D2Brush b(rt, c, a);
+    if (b.b) rt->DrawRoundedRectangle(D2D1::RoundedRect(r, rad, rad), b.b, w);
+}
+D2D1_RECT_F RF(const RECT& r) { return D2D1::RectF(float(r.left), float(r.top), float(r.right), float(r.bottom)); }
+
+// ---- Cizgi ikonlar (24 birimlik kutu; Android surumundeki ikonlarla ayni tanimlar) ----
+// Komutlar: M x y | L x y | Q cx cy x y | O cx cy r | D cx cy r (dolu) | R x0 y0 x1 y1 r | A x0 y0 x1 y1 baslangic tarama | E
+enum ChromeIcon { CiBack, CiFwd, CiReload, CiHome, CiLock, CiInfo, CiShield, CiClose, CiPlus, CiChevron, CiConsole, CiWarn, CiFile,
+                  CiMin, CiMax, CiRestore, CiUp, CiDown };
+enum : int { OpM = 1, OpL, OpQ, OpO, OpD, OpR, OpA, OpE };
+const float kChromeIcons[][56] = {
+    /*Back*/ {OpM, 20, 12, OpL, 4, 12, OpM, 10.5f, 5.5f, OpL, 4, 12, OpL, 10.5f, 18.5f, OpE},
+    /*Fwd*/ {OpM, 4, 12, OpL, 20, 12, OpM, 13.5f, 5.5f, OpL, 20, 12, OpL, 13.5f, 18.5f, OpE},
+    /*Reload*/ {OpA, 5, 5, 19, 19, 40, 290, OpM, 19.2f, 4.6f, OpL, 18.6f, 9.0f, OpL, 14.2f, 8.4f, OpE},
+    /*Home*/ {OpM, 3.5f, 11, OpL, 12, 3.8f, OpL, 20.5f, 11, OpM, 6, 9.5f, OpL, 6, 20, OpL, 18, 20, OpL, 18, 9.5f, OpM, 10, 20, OpL, 10, 14.5f, OpL, 14, 14.5f, OpL, 14, 20, OpE},
+    /*Lock*/ {OpR, 5.5f, 10.5f, 18.5f, 20.5f, 2.5f, OpM, 8.5f, 10.5f, OpL, 8.5f, 7.5f, OpA, 8.5f, 4, 15.5f, 11, 180, 180, OpL, 15.5f, 10.5f, OpE},
+    /*Info*/ {OpO, 12, 12, 9, OpM, 12, 11, OpL, 12, 16.5f, OpD, 12, 7.8f, 1.2f, OpE},
+    /*Shield*/ {OpM, 12, 3, OpL, 19.5f, 5.8f, OpL, 19.5f, 11, OpQ, 19.5f, 17.5f, 12, 21, OpQ, 4.5f, 17.5f, 4.5f, 11, OpL, 4.5f, 5.8f, OpL, 12, 3, OpE},
+    /*Close*/ {OpM, 6, 6, OpL, 18, 18, OpM, 18, 6, OpL, 6, 18, OpE},
+    /*Plus*/ {OpM, 12, 5, OpL, 12, 19, OpM, 5, 12, OpL, 19, 12, OpE},
+    /*Chevron*/ {OpM, 6, 9.5f, OpL, 12, 15.5f, OpL, 18, 9.5f, OpE},
+    /*Console*/ {OpR, 3, 5, 21, 19, 2.5f, OpM, 7, 10, OpL, 10, 12.5f, OpL, 7, 15, OpM, 12.5f, 15.5f, OpL, 17, 15.5f, OpE},
+    /*Warn*/ {OpM, 12, 4, OpL, 21, 19.5f, OpL, 3, 19.5f, OpL, 12, 4, OpM, 12, 10, OpL, 12, 14, OpD, 12, 16.8f, 1.1f, OpE},
+    /*File*/ {OpM, 6, 3.5f, OpL, 14, 3.5f, OpL, 18.5f, 8, OpL, 18.5f, 20.5f, OpL, 6, 20.5f, OpL, 6, 3.5f, OpM, 14, 3.5f, OpL, 14, 8, OpL, 18.5f, 8, OpE},
+    /*Min*/ {OpM, 6, 12, OpL, 18, 12, OpE},
+    /*Max*/ {OpR, 6.5f, 6.5f, 17.5f, 17.5f, 1.5f, OpE},
+    /*Restore*/ {OpR, 5.5f, 8.5f, 15.5f, 18.5f, 1.5f, OpM, 8.5f, 5.5f, OpL, 17, 5.5f, OpQ, 18.5f, 5.5f, 18.5f, 7, OpL, 18.5f, 15.5f, OpE},
+    /*Up*/ {OpM, 6, 14.5f, OpL, 12, 8.5f, OpL, 18, 14.5f, OpE},
+    /*Down*/ {OpM, 6, 9.5f, OpL, 12, 15.5f, OpL, 18, 9.5f, OpE},
+};
+
+// Egri ve yaylar kisa dogru parcalarina bolunur; her parca yuvarlak uclu cizgiyle cizilir (uclar birlesim gorevi de gorur).
+// Boylece cizim yalnizca DrawLine/DrawEllipse'e dayanir: tum D2D surumlerinde (Wine dahil) ayni gorunur.
+void PaintIcon(ID2D1RenderTarget* rt, int id, float cx, float cy, float size, uint32_t color, float stroke = 1.8f, float alpha = 1.f) {
+    if (id < 0 || id >= int(sizeof(kChromeIcons) / sizeof(kChromeIcons[0]))) return;
+    const float* p = kChromeIcons[id];
+    float k = size / 24.f;
+    auto X = [&](float x) { return cx + (x - 12) * k; };
+    auto Y = [&](float y) { return cy + (y - 12) * k; };
+    D2Brush br(rt, color, alpha);
+    if (!br.b) return;
+    float sw = stroke * k;
+    bool have = false;
+    D2D1_POINT_2F cur = D2D1::Point2F(cx, cy);
+    auto lineTo = [&](D2D1_POINT_2F q) {
+        if (have) rt->DrawLine(cur, q, br.b, sw, g_roundStroke);
+        cur = q;
+        have = true;
     };
+    for (int i = 0; i < 56 && int(p[i]) != OpE;) {
+        switch (int(p[i])) {
+        case OpM: cur = D2D1::Point2F(X(p[i + 1]), Y(p[i + 2])); have = true; i += 3; break;
+        case OpL: lineTo(D2D1::Point2F(X(p[i + 1]), Y(p[i + 2]))); i += 3; break;
+        case OpQ: {
+            D2D1_POINT_2F p0 = cur, c = D2D1::Point2F(X(p[i + 1]), Y(p[i + 2])), e = D2D1::Point2F(X(p[i + 3]), Y(p[i + 4]));
+            for (int n = 1; n <= 10; n++) {
+                float t = n / 10.f, u = 1 - t;
+                lineTo(D2D1::Point2F(u * u * p0.x + 2 * u * t * c.x + t * t * e.x, u * u * p0.y + 2 * u * t * c.y + t * t * e.y));
+            }
+            i += 5;
+            break;
+        }
+        case OpO: rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(X(p[i + 1]), Y(p[i + 2])), p[i + 3] * k, p[i + 3] * k), br.b, sw); i += 4; break;
+        case OpD: rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(X(p[i + 1]), Y(p[i + 2])), p[i + 3] * k, p[i + 3] * k), br.b); i += 4; break;
+        case OpR:
+            rt->DrawRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(X(p[i + 1]), Y(p[i + 2]), X(p[i + 3]), Y(p[i + 4])), p[i + 5] * k, p[i + 5] * k), br.b, sw);
+            i += 6;
+            break;
+        case OpA: {
+            float x0 = X(p[i + 1]), y0 = Y(p[i + 2]), x1 = X(p[i + 3]), y1 = Y(p[i + 4]);
+            float ecx = (x0 + x1) / 2, ecy = (y0 + y1) / 2, rx = (x1 - x0) / 2, ry = (y1 - y0) / 2;
+            float a0 = p[i + 5] * 3.14159265f / 180.f, sweep = p[i + 6] * 3.14159265f / 180.f;
+            int steps = std::max(6, int(std::fabs(p[i + 6]) / 10.f));
+            D2D1_POINT_2F s0 = D2D1::Point2F(ecx + rx * std::cos(a0), ecy + ry * std::sin(a0));
+            if (have) lineTo(s0);
+            else { cur = s0; have = true; }
+            for (int n = 1; n <= steps; n++) {
+                float a = a0 + sweep * float(n) / float(steps);
+                lineTo(D2D1::Point2F(ecx + rx * std::cos(a), ecy + ry * std::sin(a)));
+            }
+            i += 7;
+            break;
+        }
+        default: i = 56; break;
+        }
+    }
+}
+
+// merOS logosu: mavi-mor kare uzerinde beyaz kalkan ve "m" (Android uygulama simgesiyle ayni)
+void DrawLogo(ID2D1RenderTarget* rt, float x, float y, float size, float alpha = 1.f) {
+    if (!g_chromeD2D) return;
+    D2D1_GRADIENT_STOP stops[2] = {{0.0f, D2DCol(0x2856FF, alpha)}, {1.0f, D2DCol(0x7C3AED, alpha)}};
     ID2D1GradientStopCollection* gsc = nullptr;
-    if (SUCCEEDED(rt->CreateGradientStopCollection(stops, 3, &gsc)) && gsc) {
+    if (SUCCEEDED(rt->CreateGradientStopCollection(stops, 2, &gsc)) && gsc) {
         ID2D1LinearGradientBrush* lgb = nullptr;
-        if (SUCCEEDED(rt->CreateLinearGradientBrush(
-                D2D1::LinearGradientBrushProperties(D2D1::Point2F(cx - rad, cy - rad), D2D1::Point2F(cx + rad, cy + rad)),
-                gsc, &lgb)) && lgb) {
-            D2D1_RECT_F sq = D2D1::RectF(cx - rad, cy - rad, cx + rad, cy + rad);
-            rt->FillRoundedRectangle(D2D1::RoundedRect(sq, rad * 0.55f, rad * 0.55f), lgb);
+        if (SUCCEEDED(rt->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties(D2D1::Point2F(x, y), D2D1::Point2F(x + size, y + size)), gsc, &lgb)) && lgb) {
+            rt->FillRoundedRectangle(D2D1::RoundedRect(D2D1::RectF(x, y, x + size, y + size), size * 0.28f, size * 0.28f), lgb);
             lgb->Release();
         }
         gsc->Release();
     }
-    ID2D1SolidColorBrush* wb = nullptr;
-    if (SUCCEEDED(rt->CreateSolidColorBrush(D2DCol(0xFFFFFF, 0.95f), &wb)) && wb) {
-        if (g_chromeD2D) {
-            ID2D1PathGeometry* pg = nullptr;
-            if (SUCCEEDED(g_chromeD2D->CreatePathGeometry(&pg)) && pg) {
-                ID2D1GeometrySink* sk = nullptr;
-                if (SUCCEEDED(pg->Open(&sk)) && sk) {
-                    float r2 = rad * 0.54f;
-                    sk->BeginFigure(D2D1::Point2F(cx, cy - r2), D2D1_FIGURE_BEGIN_FILLED);
-                    sk->AddLine(D2D1::Point2F(cx + r2 * 0.88f, cy - r2 * 0.45f));
-                    sk->AddQuadraticBezier(D2D1::QuadraticBezierSegment(D2D1::Point2F(cx + r2 * 0.82f, cy + r2 * 0.55f), D2D1::Point2F(cx, cy + r2)));
-                    sk->AddQuadraticBezier(D2D1::QuadraticBezierSegment(D2D1::Point2F(cx - r2 * 0.82f, cy + r2 * 0.55f), D2D1::Point2F(cx - r2 * 0.88f, cy - r2 * 0.45f)));
-                    sk->EndFigure(D2D1_FIGURE_END_CLOSED);
-                    sk->Close();
-                    sk->Release();
-                    rt->FillGeometry(pg, wb);
-                }
-                pg->Release();
-            }
-        }
-        wb->Release();
-    }
-}
-
-void DrawShieldVectorD2D(ID2D1RenderTarget* rt, float cx, float cy, float r, D2D1_COLOR_F col, float strokeW) {
-    if (!g_chromeD2D) return;
+    float cx = x + size / 2, w = size * 0.60f, h = size * 0.68f, top = y + (size - h) / 2, half = w / 2, rc = w * 0.12f, side = top + h * 0.40f;
     ID2D1PathGeometry* pg = nullptr;
-    if (FAILED(g_chromeD2D->CreatePathGeometry(&pg)) || !pg) return;
-    ID2D1GeometrySink* sk = nullptr;
-    if (SUCCEEDED(pg->Open(&sk)) && sk) {
-        sk->BeginFigure(D2D1::Point2F(cx, cy - r), D2D1_FIGURE_BEGIN_FILLED);
-        sk->AddLine(D2D1::Point2F(cx + r * 0.85f, cy - r * 0.52f));
-        sk->AddQuadraticBezier(D2D1::QuadraticBezierSegment(D2D1::Point2F(cx + r * 0.82f, cy + r * 0.52f), D2D1::Point2F(cx, cy + r)));
-        sk->AddQuadraticBezier(D2D1::QuadraticBezierSegment(D2D1::Point2F(cx - r * 0.82f, cy + r * 0.52f), D2D1::Point2F(cx - r * 0.85f, cy - r * 0.52f)));
-        sk->EndFigure(D2D1_FIGURE_END_CLOSED);
-        sk->Close();
-        sk->Release();
-        ID2D1SolidColorBrush* br = nullptr;
-        if (SUCCEEDED(rt->CreateSolidColorBrush(col, &br)) && br) {
-            rt->DrawGeometry(pg, br, strokeW, g_roundStroke);
-            br->Release();
+    if (SUCCEEDED(g_chromeD2D->CreatePathGeometry(&pg)) && pg) {
+        ID2D1GeometrySink* sk = nullptr;
+        if (SUCCEEDED(pg->Open(&sk)) && sk) {
+            sk->BeginFigure(D2D1::Point2F(cx - half + rc, top), D2D1_FIGURE_BEGIN_FILLED);
+            sk->AddLine(D2D1::Point2F(cx + half - rc, top));
+            sk->AddQuadraticBezier(D2D1::QuadraticBezierSegment(D2D1::Point2F(cx + half, top), D2D1::Point2F(cx + half, top + rc)));
+            sk->AddLine(D2D1::Point2F(cx + half, side));
+            sk->AddQuadraticBezier(D2D1::QuadraticBezierSegment(D2D1::Point2F(cx + half, top + h * 0.80f), D2D1::Point2F(cx, top + h)));
+            sk->AddQuadraticBezier(D2D1::QuadraticBezierSegment(D2D1::Point2F(cx - half, top + h * 0.80f), D2D1::Point2F(cx - half, side)));
+            sk->AddLine(D2D1::Point2F(cx - half, top + rc));
+            sk->AddQuadraticBezier(D2D1::QuadraticBezierSegment(D2D1::Point2F(cx - half, top), D2D1::Point2F(cx - half + rc, top)));
+            sk->EndFigure(D2D1_FIGURE_END_CLOSED);
+            sk->Close();
+            sk->Release();
+            D2Brush wb(rt, 0xFFFFFF, alpha);
+            if (wb.b) rt->FillGeometry(pg, wb.b);
+        }
+        pg->Release();
+    }
+    // "m": dikme, kemer, dikme, kemer, dikme (yaylar parcali)
+    float mw = w * 0.56f, x0 = cx - mw / 2, r = mw / 4, y0 = top + h * 0.30f, y1 = top + h * 0.64f, sw = size * 0.075f;
+    D2Brush mb(rt, 0x3A48F5, alpha);
+    if (mb.b) {
+        for (int k = 0; k < 2; k++) {
+            float ax = x0 + 2 * r * k, acx = ax + r, acy = y0 + r;
+            D2D1_POINT_2F prev = D2D1::Point2F(ax, y1), q = D2D1::Point2F(ax, acy);
+            rt->DrawLine(prev, q, mb.b, sw, g_roundStroke);
+            prev = q;
+            for (int n = 1; n <= 16; n++) {
+                float a = 3.14159265f + 3.14159265f * float(n) / 16.f;
+                q = D2D1::Point2F(acx + r * std::cos(a), acy + r * std::sin(a));
+                rt->DrawLine(prev, q, mb.b, sw, g_roundStroke);
+                prev = q;
+            }
+            rt->DrawLine(prev, D2D1::Point2F(ax + 2 * r, y1), mb.b, sw, g_roundStroke);
         }
     }
-    pg->Release();
 }
 
 const wchar_t* g_fluentFontName = L"Segoe UI Symbol";
@@ -2424,41 +2752,18 @@ void MakeFonts() {
     SendMessageW(g_console, WM_SETFONT, WPARAM(g_monoFont), TRUE);
 }
 
-// ---------------- Yer İmleri Cubugu (Bookmarks Bar) ----------------
+// ---------------- Cerceve yerlesimi ----------------
+// 1. satir (komuta seridi): logo/menu, gezinme kapsulu, adres alani (guvenlik simgesi + Kalkan sayaci),
+//    JS ve konsol dugmeleri, pencere dugmeleri. 2. satir: sekmeler. Yer imi cubugu yok: kisayollar ana sayfada.
 
-struct BookmarkItem {
-    const wchar_t* titleTr;
-    const wchar_t* titleEn;
-    const wchar_t* url;
-    const wchar_t* badge;
-    uint32_t color;
-};
-
-const BookmarkItem kBookmarks[] = {
-    {L"YouTube",       L"YouTube",       L"https://www.youtube.com/",      L"\u25B6", 0xE62117},
-    {L"Vikipedi",      L"Wikipedia",     L"https://tr.wikipedia.org/",     L"W",      0x334155},
-    {L"GitHub",        L"GitHub",        L"https://github.com/",           L"G",      0x1E293B},
-    {L"Hacker News",   L"Hacker News",   L"https://news.ycombinator.com/", L"Y",      0xFF6600},
-    {L"CNN Lite",      L"CNN Lite",      L"https://lite.cnn.com/",         L"C",      0xCC0000},
-    {L"BBC Haber",     L"BBC News",      L"https://www.bbc.com/news",      L"B",      0x991B1B},
-    {L"MerEngine",     L"MerEngine",     L"about:engine",                  L"M",      0x0284C7},
-};
-const int kBookmarkCount = int(sizeof(kBookmarks) / sizeof(kBookmarks[0]));
-int g_bmHover = -1;
-
-void GetBookmarkRects(int winW, float s, int bmTop, int bmH, std::vector<RECT>& out) {
-    out.clear();
-    int x = int(10 * s);
-    int padY = int(3 * s);
-    for (int i = 0; i < kBookmarkCount; i++) {
-        const wchar_t* lbl = T(kBookmarks[i].titleTr, kBookmarks[i].titleEn);
-        int w = int((34 + wcslen(lbl) * 6.8f) * s);
-        RECT r{x, bmTop + padY, x + w, bmTop + bmH - padY};
-        out.push_back(r);
-        x += w + int(6 * s);
-        if (x > winW - int(40 * s)) break;
-    }
+struct ChromeGeo { int navH, tabsH, pad, btn; };
+ChromeGeo Geo() {
+    float s = Scale();
+    return {int(52 * s), int(40 * s), int(10 * s), int(34 * s)};
 }
+RECT g_navCapsule{}, g_capMin{}, g_capMax{}, g_capClose{}, g_shieldChip{}, g_secIconRect{};
+int g_capHover = 0;      // 1 simge durumu, 2 buyut, 3 kapat
+int g_shownBlocked = -1; // Kalkan sayacinda gosterilen deger
 
 bool ShouldShowStatusBar() {
     if (!g_hoverText.empty()) return true;
@@ -2466,63 +2771,85 @@ bool ShouldShowStatusBar() {
     return false;
 }
 
+int BarBottom() {
+    float s = Scale();
+    ChromeGeo g = Geo();
+    return g.navH + g.tabsH + (g_findVisible ? int(42 * s) : 0) + (g_hangVisible ? int(44 * s) : 0);
+}
+
 void LayoutFrame() {
     RECT rc;
     GetClientRect(g_frame, &rc);
     float s = Scale();
-    int pad = int(8 * s), bh = int(32 * s), bw = int(32 * s);
-    int tabsH = int(42 * s);
-    int navH = int(42 * s);
-    int bmH = int(28 * s);
-    int bar = tabsH + navH + bmH;
-    int con = g_consoleVisible ? int(170 * s) : 0;
+    ChromeGeo g = Geo();
+    int con = g_consoleVisible ? int(180 * s) : 0;
     bool showSb = ShouldShowStatusBar();
-    int sb = showSb ? int(22 * s) : 0;
+    int sb = showSb ? int(24 * s) : 0;
+    int cy = g.navH / 2;
+    int by = cy - g.btn / 2;
 
-    MoveWindow(g_tabsWnd, 0, 0, rc.right, tabsH, TRUE);
-    int y0 = tabsH + (navH - bh) / 2;
-    int x = pad;
-    for (HWND b : {g_back, g_fwd, g_reload, g_home}) { MoveWindow(b, x, y0, bw, bh, TRUE); x += bw + int(3 * s); }
+    // pencere dugmeleri (cerceve cizer)
+    int cw = int(46 * s), ch = int(36 * s);
+    g_capClose = RECT{rc.right - cw, 0, rc.right, ch};
+    g_capMax = RECT{rc.right - 2 * cw, 0, rc.right - cw, ch};
+    g_capMin = RECT{rc.right - 3 * cw, 0, rc.right - 2 * cw, ch};
 
-    int rx = int(rc.right) - pad - bw;
-    if (g_menuBtn) { MoveWindow(g_menuBtn, rx, y0, bw, bh, TRUE); rx -= bw + int(4 * s); }
-    if (g_consoleBtn) { MoveWindow(g_consoleBtn, rx, y0, bw, bh, TRUE); rx -= bw + int(4 * s); }
-    if (g_js) { MoveWindow(g_js, rx, y0, bw, bh, TRUE); rx -= int(8 * s); }
+    int x = g.pad;
+    if (g_menuBtn) MoveWindow(g_menuBtn, x, by, g.btn, g.btn, TRUE);
+    x += g.btn + int(12 * s);
+    // gezinme kapsulu: dort dugme tek bir yuvarlak kutuda
+    int capPad = int(12 * s);
+    g_navCapsule = RECT{x, by - int(2 * s), x + 4 * g.btn + 2 * capPad, by + g.btn + int(2 * s)};
+    int bx = x + capPad;
+    for (HWND b : {g_back, g_fwd, g_reload, g_home}) { MoveWindow(b, bx, by, g.btn, g.btn, TRUE); bx += g.btn; }
+    x = g_navCapsule.right + int(12 * s);
 
-    int minLeft = x + int(10 * s);
-    int maxRight = std::max(minLeft + int(180 * s), rx);
-    int availW = maxRight - minLeft;
-    int idealW = std::min(availW, int(760 * s));
-    int pillLeft = minLeft + (availW - idealW) / 2;
-    int pillRight = pillLeft + idealW;
-    g_urlPillRect = RECT{pillLeft, y0, pillRight, y0 + bh};
+    int right = g_capMin.left - int(10 * s);
+    if (g_consoleBtn) { MoveWindow(g_consoleBtn, right - g.btn, by, g.btn, g.btn, TRUE); right -= g.btn + int(6 * s); }
+    int jsW = int(54 * s);
+    if (g_js) { MoveWindow(g_js, right - jsW, by, jsW, g.btn, TRUE); right -= jsW + int(12 * s); }
 
-    int leftBadgesW = int(82 * s); // [Kalkan merOS / HTTPS] rozeti
+    int fh = int(38 * s);
+    g_urlPillRect = RECT{x, cy - fh / 2, std::max(x + int(220 * s), right), cy + fh / 2};
+    int secW = int(38 * s), chipW = int(66 * s);
+    g_secIconRect = RECT{g_urlPillRect.left, g_urlPillRect.top, g_urlPillRect.left + secW, g_urlPillRect.bottom};
+    g_shieldChip = RECT{g_urlPillRect.right - chipW - int(5 * s), g_urlPillRect.top + int(5 * s), g_urlPillRect.right - int(5 * s), g_urlPillRect.bottom - int(5 * s)};
     ShowWindow(g_sec, SW_HIDE);
-    int editTop = y0 + int(6 * s), editH = bh - int(12 * s);
-    MoveWindow(g_addr, pillLeft + leftBadgesW, editTop, std::max(40, pillRight - pillLeft - leftBadgesW - int(14 * s)), editH, TRUE);
+    // tek satirlik EDIT dikey ortalanmaz: yuksekligi yazi tipi satirina esitle
+    int editH = int(20 * s);
+    if (HDC tdc = GetDC(g_addr)) {
+        HGDIOBJ of = SelectObject(tdc, g_uiFont);
+        TEXTMETRICW tm{};
+        if (GetTextMetricsW(tdc, &tm)) editH = int(tm.tmHeight) + 2;
+        SelectObject(tdc, of);
+        ReleaseDC(g_addr, tdc);
+    }
+    int editL = g_secIconRect.right;
+    MoveWindow(g_addr, editL, cy - editH / 2, std::max(40, int(g_shieldChip.left - int(8 * s) - editL)), editH, TRUE);
 
-    int top = bar;
-    int findH = g_findVisible ? int(38 * s) : 0;
+    MoveWindow(g_tabsWnd, 0, g.navH, rc.right, g.tabsH, TRUE);
+    int top = g.navH + g.tabsH;
+
+    int findH = g_findVisible ? int(42 * s) : 0;
     if (g_findVisible) {
-        int fy = top + int(5 * s), fh = int(28 * s);
+        int fy = top + int(6 * s), fhh = int(30 * s);
         int fw = int(260 * s), iw = int(90 * s), bw2 = int(30 * s);
-        int fx = std::max(pad, int(rc.right) - pad - fw - iw - 3 * bw2 - int(14 * s));
-        MoveWindow(g_findEdit, fx, fy + int(4 * s), fw - int(8 * s), fh - int(8 * s), TRUE);
-        MoveWindow(g_findInfo, fx + fw + int(6 * s), fy + int(5 * s), iw, fh - int(8 * s), TRUE);
-        int bx = fx + fw + iw + int(8 * s);
-        MoveWindow(g_findPrev, bx, fy, bw2, fh, TRUE);
-        MoveWindow(g_findNext, bx + bw2 + int(2 * s), fy, bw2, fh, TRUE);
-        MoveWindow(g_findClose, bx + 2 * bw2 + int(6 * s), fy, bw2, fh, TRUE);
+        int fx = std::max(g.pad, int(rc.right) - g.pad - fw - iw - 3 * bw2 - int(16 * s));
+        MoveWindow(g_findEdit, fx + int(12 * s), fy + (fhh - editH) / 2, fw - int(24 * s), editH, TRUE);
+        MoveWindow(g_findInfo, fx + fw + int(8 * s), fy + (fhh - editH) / 2 + int(2 * s), iw, editH, TRUE);
+        int bx2 = fx + fw + iw + int(8 * s);
+        MoveWindow(g_findPrev, bx2, fy, bw2, fhh, TRUE);
+        MoveWindow(g_findNext, bx2 + bw2 + int(2 * s), fy, bw2, fhh, TRUE);
+        MoveWindow(g_findClose, bx2 + 2 * bw2 + int(6 * s), fy, bw2, fhh, TRUE);
     }
     for (HWND f : {g_findEdit, g_findInfo, g_findPrev, g_findNext, g_findClose}) ShowWindow(f, g_findVisible ? SW_SHOW : SW_HIDE);
     top += findH;
-    int hangH = g_hangVisible ? int(40 * s) : 0;
+    int hangH = g_hangVisible ? int(44 * s) : 0;
     if (g_hangVisible) {
-        int hy = top + int(6 * s), hh = int(28 * s), bw2 = int(130 * s);
-        MoveWindow(g_hangStop, int(rc.right) - pad - bw2, hy, bw2, hh, TRUE);
-        MoveWindow(g_hangWait, int(rc.right) - pad - 2 * bw2 - int(6 * s), hy, bw2, hh, TRUE);
-        MoveWindow(g_hangText, pad + int(6 * s), hy + int(5 * s), std::max(50, int(rc.right) - 2 * bw2 - 3 * pad - int(20 * s)), hh - int(6 * s), TRUE);
+        int hy = top + int(7 * s), hh = int(30 * s), bw2 = int(130 * s);
+        MoveWindow(g_hangStop, int(rc.right) - g.pad - bw2, hy, bw2, hh, TRUE);
+        MoveWindow(g_hangWait, int(rc.right) - g.pad - 2 * bw2 - int(8 * s), hy, bw2, hh, TRUE);
+        MoveWindow(g_hangText, g.pad + int(34 * s), hy + int(6 * s), std::max(50, int(rc.right) - 2 * bw2 - 3 * g.pad - int(50 * s)), hh - int(10 * s), TRUE);
     }
     for (HWND hw : {g_hangText, g_hangWait, g_hangStop}) ShowWindow(hw, g_hangVisible ? SW_SHOW : SW_HIDE);
     top += hangH;
@@ -2530,13 +2857,32 @@ void LayoutFrame() {
     MoveWindow(g_console, 0, int(rc.bottom) - sb - con, rc.right, con, TRUE);
     ShowWindow(g_console, g_consoleVisible ? SW_SHOW : SW_HIDE);
     if (showSb) {
-        MoveWindow(g_status, pad, rc.bottom - sb + int(3 * s), rc.right - 2 * pad, sb - int(4 * s), TRUE);
+        MoveWindow(g_status, g.pad, rc.bottom - sb + int(4 * s), rc.right - 2 * g.pad, sb - int(6 * s), TRUE);
         ShowWindow(g_status, SW_SHOW);
     } else {
         ShowWindow(g_status, SW_HIDE);
     }
     InvalidateTabs();
     InvalidateRect(g_frame, nullptr, FALSE);
+}
+
+// Tema degisikligi (Windows acik/koyu): fircalar, pencere cercevesi, dahili sayfalar
+void ApplyChromeTheme(bool dark) {
+    g_darkUi = dark;
+    g_th = dark ? kDarkTheme : kLightTheme;
+    i18n::SetDarkTheme(dark);
+    for (HBRUSH* b : {&g_brNavBg, &g_brUrlBg, &g_brStatusBg, &g_brConBg, &g_brHang})
+        if (*b) { DeleteObject(*b); *b = nullptr; }
+    g_brNavBg = CreateSolidBrush(Cr(g_th.bg));
+    g_brUrlBg = CreateSolidBrush(Cr(g_th.surface));
+    g_brStatusBg = CreateSolidBrush(Cr(g_th.bg));
+    g_brConBg = CreateSolidBrush(Cr(g_th.consoleBg));
+    g_brHang = CreateSolidBrush(Cr(g_th.hangBg));
+    if (g_frame) {
+        BOOL d = dark ? TRUE : FALSE;
+        DwmSetWindowAttribute(g_frame, 20 /*DWMWA_USE_IMMERSIVE_DARK_MODE*/, &d, sizeof(d));
+        RedrawWindow(g_frame, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+    }
 }
 
 void ToggleConsole() {
@@ -2570,39 +2916,30 @@ std::wstring TabTitle(const Tab& t) {
     return t.loadingUrl.empty() ? std::wstring(T(L"Yeni Sekme", L"New Tab")) : t.loadingUrl;
 }
 
-void WinCaptionRects(const RECT& rc, RECT& rChev, RECT& rMin, RECT& rMax, RECT& rClose) {
-    float s = Scale();
-    int bw = int(44 * s);
-    int cw = int(34 * s);
-    int bh = int(rc.bottom);
-    rClose = RECT{rc.right - bw, 0, rc.right, bh};
-    rMax   = RECT{rc.right - 2 * bw, 0, rc.right - bw, bh};
-    rMin   = RECT{rc.right - 3 * bw, 0, rc.right - 2 * bw, bh};
-    rChev  = RECT{rc.right - 3 * bw - cw - int(6 * s), 0, rc.right - 3 * bw - int(6 * s), bh};
-}
-
-void TabLayout(std::vector<TabGeom>& out, RECT& plus) {
+// Sekmeler: adres satirinin altinda, yuvarlak "hap" kartlar. Sag uc: tum sekmeler listesi.
+void TabLayout(std::vector<TabGeom>& out, RECT& plus, RECT& list) {
     RECT rc;
     GetClientRect(g_tabsWnd, &rc);
     float s = Scale();
-    int left = int(8 * s), top = int(5 * s), bottom = int(rc.bottom) - int(5 * s);
-    int plusW = int(32 * s);
-    int captionReserve = int(184 * s);
-    int avail = std::max(80, int(rc.right) - left - plusW - captionReserve);
+    int left = int(10 * s), top = int(5 * s), bottom = int(rc.bottom) - int(7 * s);
+    int ph = bottom - top;
+    list = RECT{int(rc.right) - int(10 * s) - ph, top, int(rc.right) - int(10 * s), bottom};
+    int gap = int(6 * s);
+    int avail = std::max(80, int(list.left) - left - ph - 3 * gap);
     int n = int(std::max<size_t>(1, g_tabs.size()));
-    int w = std::min(int(224 * s), std::max(int(68 * s), avail / n));
+    int w = std::min(int(230 * s), std::max(int(84 * s), avail / n - gap));
     out.clear();
     for (int i = 0; i < int(g_tabs.size()); i++) {
         TabGeom g;
-        g.tab = RECT{left + i * w, top, left + (i + 1) * w - int(5 * s), bottom};
+        int tx = left + i * (w + gap);
+        g.tab = RECT{tx, top, tx + w, bottom};
         int cs = int(20 * s);
         int cx = g.tab.right - int(7 * s) - cs, cy = (top + bottom - cs) / 2;
         g.close = RECT{cx, cy, cx + cs, cy + cs};
         out.push_back(g);
     }
-    int px = left + int(g_tabs.size()) * w + int(2 * s);
-    int ph = int(28 * s);
-    plus = RECT{px, (top + bottom - ph) / 2, px + ph, (top + bottom - ph) / 2 + ph};
+    int px = left + int(g_tabs.size()) * (w + gap);
+    plus = RECT{px, top, px + ph, bottom};
 }
 
 void PaintTabs(HWND h) {
@@ -2614,215 +2951,73 @@ void PaintTabs(HWND h) {
     HBITMAP bmp = CreateCompatibleBitmap(wdc, rc.right, rc.bottom);
     HGDIOBJ oldBmp = SelectObject(dc, bmp);
     float s = Scale();
-
+    const ChromeTheme& th = g_th;
     if (ID2D1DCRenderTarget* rt = BindChromeDC(dc, rc)) {
         rt->BeginDraw();
-
-        // merOS Shield Siber-Obsidyen sekme seridi arka plani (#0C111A -> #101723)
-        D2D1_GRADIENT_STOP bgStops[2] = {
-            {0.0f, D2DCol(0x0C111A)},
-            {1.0f, D2DCol(0x101723)}
-        };
-        ID2D1GradientStopCollection* bgGsc = nullptr;
-        if (SUCCEEDED(rt->CreateGradientStopCollection(bgStops, 2, &bgGsc)) && bgGsc) {
-            ID2D1LinearGradientBrush* bgBr = nullptr;
-            if (SUCCEEDED(rt->CreateLinearGradientBrush(
-                    D2D1::LinearGradientBrushProperties(D2D1::Point2F(0, 0), D2D1::Point2F(float(rc.right), float(rc.bottom))),
-                    bgGsc, &bgBr)) && bgBr) {
-                rt->FillRectangle(D2D1::RectF(0, 0, float(rc.right), float(rc.bottom)), bgBr);
-                bgBr->Release();
-            }
-            bgGsc->Release();
-        }
-
+        rt->Clear(D2DCol(th.bg));
         std::vector<TabGeom> geo;
-        RECT plus;
-        TabLayout(geo, plus);
+        RECT plus, list;
+        TabLayout(geo, plus, list);
         for (size_t i = 0; i < geo.size(); i++) {
             const Tab& t = *g_tabs[i];
             bool active = i == g_cur, hover = int(i) == g_tabHover;
-            RECT r = geo[i].tab;
-            D2D1_RECT_F rf = D2D1::RectF(float(r.left) + 0.5f, float(r.top) + 0.5f, float(r.right) - 0.5f, float(r.bottom) - 0.5f);
-            float rad = 8.0f * s;
-            D2D1_ROUNDED_RECT rr = D2D1::RoundedRect(rf, rad, rad);
-
+            D2D1_RECT_F rf = RF(geo[i].tab);
+            float rad = (rf.bottom - rf.top) / 2;
             if (active) {
-                // Aktif sekme ic dolgusu (#1E293B -> #161F30)
-                D2D1_GRADIENT_STOP tStops[2] = {
-                    {0.0f, D2DCol(0x1E293B)},
-                    {1.0f, D2DCol(0x161F30)}
-                };
-                ID2D1GradientStopCollection* tGsc = nullptr;
-                if (SUCCEEDED(rt->CreateGradientStopCollection(tStops, 2, &tGsc)) && tGsc) {
-                    ID2D1LinearGradientBrush* tBr = nullptr;
-                    if (SUCCEEDED(rt->CreateLinearGradientBrush(
-                            D2D1::LinearGradientBrushProperties(D2D1::Point2F(rf.left, rf.top), D2D1::Point2F(rf.left, rf.bottom)),
-                            tGsc, &tBr)) && tBr) {
-                        rt->FillRoundedRectangle(rr, tBr);
-                        tBr->Release();
-                    }
-                    tGsc->Release();
-                }
-                // merOS Shield Siber-Mavi / Zumrut gradyan sekme cercevesi (#0EA5E9 -> #3B82F6 -> #10B981)
-                D2D1_GRADIENT_STOP bStops[3] = {
-                    {0.0f, D2DCol(0x0EA5E9, 0.90f)},
-                    {0.5f, D2DCol(0x3B82F6, 0.85f)},
-                    {1.0f, D2DCol(0x10B981, 0.85f)}
-                };
-                ID2D1GradientStopCollection* bGsc = nullptr;
-                if (SUCCEEDED(rt->CreateGradientStopCollection(bStops, 3, &bGsc)) && bGsc) {
-                    ID2D1LinearGradientBrush* bBr = nullptr;
-                    if (SUCCEEDED(rt->CreateLinearGradientBrush(
-                            D2D1::LinearGradientBrushProperties(D2D1::Point2F(rf.left, rf.top), D2D1::Point2F(rf.right, rf.bottom)),
-                            bGsc, &bBr)) && bBr) {
-                        rt->DrawRoundedRectangle(rr, bBr, 1.3f * s);
-                        bBr->Release();
-                    }
-                    bGsc->Release();
-                }
+                FillRR(rt, rf, rad, th.surface);
+                StrokeRR(rt, D2D1::RectF(rf.left + 0.5f, rf.top + 0.5f, rf.right - 0.5f, rf.bottom - 0.5f), rad, th.line, 1.f);
             } else if (hover) {
-                ID2D1SolidColorBrush* hBr = nullptr;
-                if (SUCCEEDED(rt->CreateSolidColorBrush(D2DCol(0x182234), &hBr)) && hBr) {
-                    rt->FillRoundedRectangle(rr, hBr);
-                    hBr->Release();
-                }
-                ID2D1SolidColorBrush* hbBr = nullptr;
-                if (SUCCEEDED(rt->CreateSolidColorBrush(D2DCol(0x28364E), &hbBr)) && hbBr) {
-                    rt->DrawRoundedRectangle(rr, hbBr, 1.0f);
-                    hbBr->Release();
-                }
+                FillRR(rt, rf, rad, th.hover);
             }
-
-            // Sekme ikonu (merOS Kalkan amblemi veya site rozeti)
-            float icx = float(r.left) + 18.0f * s, icy = (float(r.top) + float(r.bottom)) * 0.5f, ir = 8.0f * s;
-            bool isInternal = !t.page || t.page->internal || StartsWith(ToLower(t.page->Url()), L"about:");
+            // site rozeti: harf dairesi; yukleniyorsa vurgu halkasi, dahili sayfada logo
+            float icx = rf.left + 17.f * s, icy = (rf.top + rf.bottom) / 2, ir = 8.f * s;
+            bool internal = !t.page || t.page->internal || StartsWith(ToLower(t.page->Url()), L"about:");
             if (t.loading) {
-                ID2D1SolidColorBrush* lBr = nullptr;
-                if (SUCCEEDED(rt->CreateSolidColorBrush(D2DCol(0x38BDF8), &lBr)) && lBr) {
-                    rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(icx, icy), ir, ir), lBr, 2.0f * s);
-                    lBr->Release();
-                }
-            } else if (isInternal) {
-                DrawBrandOrbD2D(rt, icx, icy, ir);
+                D2Brush lb(rt, th.accent);
+                if (lb.b) rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(icx, icy), ir - s, ir - s), lb.b, 2.f * s);
+            } else if (internal) {
+                DrawLogo(rt, icx - ir, icy - ir, 2 * ir);
             } else {
                 Url u = ParseUrl(t.page->Url());
-                uint32_t col = 0x10B981;
-                if (t.hungShown) col = 0xF97316;
-                else if (t.page->ytLite || (u.ok && u.host.find(L"youtube") != std::wstring::npos)) col = 0xEF4444;
-                else if (!t.page->secure) col = 0x64748B;
-                ID2D1SolidColorBrush* fBr = nullptr;
-                if (SUCCEEDED(rt->CreateSolidColorBrush(D2DCol(col), &fBr)) && fBr) {
-                    rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(icx, icy), ir, ir), fBr);
-                    fBr->Release();
-                }
-                std::wstring letter = L"W";
+                uint32_t col = th.accent;
+                if (t.hungShown) col = th.warn;
+                else if (t.page->ytLite) col = 0xE5252A;
+                else if (!t.page->secure) col = th.muted;
+                D2Brush fb(rt, col);
+                if (fb.b) rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(icx, icy), ir, ir), fb.b);
+                std::wstring letter = L"•";
                 if (u.ok && !u.host.empty()) {
                     std::wstring host = u.host;
                     if (StartsWith(host, L"www.")) host = host.substr(4);
                     if (!host.empty()) letter = std::wstring(1, wchar_t(towupper(host[0])));
                 }
-                DrawD2DText(rt, letter, D2D1::RectF(icx - ir, icy - ir, icx + ir, icy + ir), 10.0f * s,
-                            D2DCol(0xFFFFFF), DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, false);
+                DrawD2DText(rt, letter, D2D1::RectF(icx - ir, icy - ir, icx + ir, icy + ir), 10.f * s, D2DCol(0xFFFFFF),
+                            DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, false);
             }
-
-            // Sekme basligi (DirectWrite ClearType)
+            bool showClose = active || hover;
             std::wstring title = TabTitle(t);
-            D2D1_RECT_F tr = D2D1::RectF(icx + ir + 8.0f * s, float(r.top), float(geo[i].close.left) - 4.0f * s, float(r.bottom));
-            DrawD2DText(rt, title, tr, 12.0f * s,
-                        active ? D2DCol(0xF8FAFC) : hover ? D2DCol(0xE2E8F0) : D2DCol(0x94A3B8),
-                        active ? DWRITE_FONT_WEIGHT_MEDIUM : DWRITE_FONT_WEIGHT_NORMAL);
-
-            // Sekme kapat (x) dugmesi
-            if (active || hover || (r.right - r.left) > int(90 * s)) {
-                RECT cr = geo[i].close;
-                D2D1_RECT_F crf = D2D1::RectF(float(cr.left), float(cr.top), float(cr.right), float(cr.bottom));
-                if (int(i) == g_tabHoverClose) {
-                    ID2D1SolidColorBrush* cb = nullptr;
-                    if (SUCCEEDED(rt->CreateSolidColorBrush(D2DCol(0x334155), &cb)) && cb) {
-                        rt->FillRoundedRectangle(D2D1::RoundedRect(crf, 5.0f * s, 5.0f * s), cb);
-                        cb->Release();
-                    }
-                }
-                ID2D1SolidColorBrush* xb = nullptr;
-                if (SUCCEEDED(rt->CreateSolidColorBrush(D2DCol(int(i) == g_tabHoverClose ? 0xFFFFFF : 0xCBD5E1), &xb)) && xb) {
-                    float m = 5.8f * s;
-                    rt->DrawLine(D2D1::Point2F(crf.left + m, crf.top + m), D2D1::Point2F(crf.right - m, crf.bottom - m), xb, 1.4f * s, g_roundStroke);
-                    rt->DrawLine(D2D1::Point2F(crf.right - m, crf.top + m), D2D1::Point2F(crf.left + m, crf.bottom - m), xb, 1.4f * s, g_roundStroke);
-                    xb->Release();
-                }
+            float tr = showClose ? float(geo[i].close.left) - 2.f * s : rf.right - 12.f * s;
+            DrawD2DText(rt, title, D2D1::RectF(icx + ir + 8.f * s, rf.top, tr, rf.bottom), 12.5f * s, D2DCol(active ? th.text : th.muted),
+                        active ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_NORMAL);
+            if (showClose) {
+                D2D1_RECT_F crf = RF(geo[i].close);
+                if (int(i) == g_tabHoverClose) FillRR(rt, crf, (crf.bottom - crf.top) / 2, th.press);
+                PaintIcon(rt, CiClose, (crf.left + crf.right) / 2, (crf.top + crf.bottom) / 2, 14.f * s, th.icon, 2.2f);
             }
         }
-
-        // Yeni sekme (+) dugmesi
-        D2D1_RECT_F pf = D2D1::RectF(float(plus.left), float(plus.top), float(plus.right), float(plus.bottom));
-        if (g_tabPlusHover) {
-            ID2D1SolidColorBrush* pb = nullptr;
-            if (SUCCEEDED(rt->CreateSolidColorBrush(D2DCol(0x1E293B), &pb)) && pb) {
-                rt->FillRoundedRectangle(D2D1::RoundedRect(pf, 7.0f * s, 7.0f * s), pb);
-                pb->Release();
-            }
-        }
-        ID2D1SolidColorBrush* pxb = nullptr;
-        if (SUCCEEDED(rt->CreateSolidColorBrush(D2DCol(0xE2E8F0), &pxb)) && pxb) {
-            float pcx = (pf.left + pf.right) * 0.5f, pcy = (pf.top + pf.bottom) * 0.5f, pm = 5.5f * s;
-            rt->DrawLine(D2D1::Point2F(pcx - pm, pcy), D2D1::Point2F(pcx + pm, pcy), pxb, 1.5f * s, g_roundStroke);
-            rt->DrawLine(D2D1::Point2F(pcx, pcy - pm), D2D1::Point2F(pcx, pcy + pm), pxb, 1.5f * s, g_roundStroke);
-            pxb->Release();
-        }
-
-        // Sag ust pencere kontrol dugmeleri
-        RECT rChev, rMin, rMax, rClose;
-        WinCaptionRects(rc, rChev, rMin, rMax, rClose);
-        auto drawCapBg = [&](const RECT& br, int id) {
-            if (g_winBtnHover == id) {
-                ID2D1SolidColorBrush* hb = nullptr;
-                uint32_t hc = (id == 3) ? 0xE81123 : 0x1E293B;
-                if (SUCCEEDED(rt->CreateSolidColorBrush(D2DCol(hc), &hb)) && hb) {
-                    rt->FillRectangle(D2D1::RectF(float(br.left), float(br.top), float(br.right), float(br.bottom)), hb);
-                    hb->Release();
-                }
-            }
-        };
-        drawCapBg(rChev, 4);
-        drawCapBg(rMin, 1);
-        drawCapBg(rMax, 2);
-        drawCapBg(rClose, 3);
-
-        ID2D1SolidColorBrush* icBr = nullptr;
-        if (SUCCEEDED(rt->CreateSolidColorBrush(D2DCol(0xCBD5E1), &icBr)) && icBr) {
-            {
-                float cx = (rChev.left + rChev.right) * 0.5f, cy = (rChev.top + rChev.bottom) * 0.5f, d = 3.8f * s;
-                rt->DrawLine(D2D1::Point2F(cx - d, cy - d * 0.45f), D2D1::Point2F(cx, cy + d * 0.55f), icBr, 1.3f * s, g_roundStroke);
-                rt->DrawLine(D2D1::Point2F(cx, cy + d * 0.55f), D2D1::Point2F(cx + d, cy - d * 0.45f), icBr, 1.3f * s, g_roundStroke);
-            }
-            {
-                ID2D1SolidColorBrush* sepBr = nullptr;
-                if (SUCCEEDED(rt->CreateSolidColorBrush(D2DCol(0x1E293B), &sepBr)) && sepBr) {
-                    float sx = float(rMin.left) - 2.0f * s;
-                    rt->DrawLine(D2D1::Point2F(sx, 11.0f * s), D2D1::Point2F(sx, float(rc.bottom) - 11.0f * s), sepBr, 1.0f);
-                    sepBr->Release();
-                }
-            }
-            {
-                float cx = (rMin.left + rMin.right) * 0.5f, cy = (rMin.top + rMin.bottom) * 0.5f, d = 5.0f * s;
-                rt->DrawLine(D2D1::Point2F(cx - d, cy), D2D1::Point2F(cx + d, cy), icBr, 1.2f * s);
-            }
-            {
-                float cx = (rMax.left + rMax.right) * 0.5f, cy = (rMax.top + rMax.bottom) * 0.5f, d = 4.6f * s;
-                rt->DrawRectangle(D2D1::RectF(cx - d, cy - d, cx + d, cy + d), icBr, 1.2f * s);
-            }
-            {
-                icBr->SetColor(D2DCol(g_winBtnHover == 3 ? 0xFFFFFF : 0xCBD5E1));
-                float cx = (rClose.left + rClose.right) * 0.5f, cy = (rClose.top + rClose.bottom) * 0.5f, d = 4.8f * s;
-                rt->DrawLine(D2D1::Point2F(cx - d, cy - d), D2D1::Point2F(cx + d, cy + d), icBr, 1.3f * s, g_roundStroke);
-                rt->DrawLine(D2D1::Point2F(cx + d, cy - d), D2D1::Point2F(cx - d, cy + d), icBr, 1.3f * s, g_roundStroke);
-            }
-            icBr->Release();
-        }
-
+        // yeni sekme
+        D2D1_RECT_F pf = RF(plus);
+        if (g_tabPlusHover) FillRR(rt, pf, (pf.bottom - pf.top) / 2, th.hover);
+        PaintIcon(rt, CiPlus, (pf.left + pf.right) / 2, (pf.top + pf.bottom) / 2, 18.f * s, th.icon, 2.f);
+        // tum sekmeler listesi
+        D2D1_RECT_F lf = RF(list);
+        if (g_winBtnHover == 4) FillRR(rt, lf, (lf.bottom - lf.top) / 2, th.hover);
+        PaintIcon(rt, CiChevron, (lf.left + lf.right) / 2, (lf.top + lf.bottom) / 2, 16.f * s, th.icon, 2.f);
+        // alt cizgi: cerceve ile sayfa arasi
+        D2Brush ln(rt, th.line);
+        if (ln.b) rt->DrawLine(D2D1::Point2F(0, float(rc.bottom) - 0.5f), D2D1::Point2F(float(rc.right), float(rc.bottom) - 0.5f), ln.b, 1.f);
         rt->EndDraw();
     }
-
     BitBlt(wdc, 0, 0, rc.right, rc.bottom, dc, 0, 0, SRCCOPY);
     SelectObject(dc, oldBmp);
     DeleteObject(bmp);
@@ -2830,31 +3025,22 @@ void PaintTabs(HWND h) {
     EndPaint(h, &ps);
 }
 
-void TabHit(int x, int y, int& tab, int& close, bool& plusHit, int& winBtn) {
-    RECT rc;
-    GetClientRect(g_tabsWnd, &rc);
-    RECT rChev, rMin, rMax, rClose;
-    WinCaptionRects(rc, rChev, rMin, rMax, rClose);
-    POINT pt{x, y};
-    winBtn = 0;
-    if (PtInRect(&rMin, pt)) winBtn = 1;
-    else if (PtInRect(&rMax, pt)) winBtn = 2;
-    else if (PtInRect(&rClose, pt)) winBtn = 3;
-    else if (PtInRect(&rChev, pt)) winBtn = 4;
-
+// listBtn: 4 = tum sekmeler listesi
+void TabHit(int x, int y, int& tab, int& close, bool& plusHit, int& listBtn) {
     std::vector<TabGeom> geo;
-    RECT plus;
-    TabLayout(geo, plus);
+    RECT plus, list;
+    TabLayout(geo, plus, list);
+    POINT pt{x, y};
+    listBtn = PtInRect(&list, pt) ? 4 : 0;
     tab = close = -1;
-    plusHit = (winBtn == 0) && (PtInRect(&plus, pt) != 0);
-    if (winBtn == 0) {
-        for (size_t i = 0; i < geo.size(); i++) {
-            if (PtInRect(&geo[i].tab, pt)) {
-                tab = int(i);
-                RECT c = geo[i].close;
-                InflateRect(&c, 3, 3);
-                if (PtInRect(&c, pt)) close = int(i);
-            }
+    plusHit = listBtn == 0 && PtInRect(&plus, pt) != 0;
+    if (listBtn) return;
+    for (size_t i = 0; i < geo.size(); i++) {
+        if (PtInRect(&geo[i].tab, pt)) {
+            tab = int(i);
+            RECT c = geo[i].close;
+            InflateRect(&c, 3, 3);
+            if ((i == g_cur || int(i) == g_tabHover) && PtInRect(&c, pt)) close = int(i);
         }
     }
 }
@@ -2864,20 +3050,21 @@ LRESULT CALLBACK TabsProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_ERASEBKGND: return 1;
     case WM_PAINT: PaintTabs(h); return 0;
     case WM_NCHITTEST: {
+        // bos alan: pencereyi surukleme icin cerceveye birak
         POINT pt{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
         ScreenToClient(h, &pt);
-        int t, c, wb;
+        int t, c, lb;
         bool p;
-        TabHit(pt.x, pt.y, t, c, p, wb);
-        if (t < 0 && !p && wb == 0) return HTTRANSPARENT;
+        TabHit(pt.x, pt.y, t, c, p, lb);
+        if (t < 0 && !p && lb == 0) return HTTRANSPARENT;
         return HTCLIENT;
     }
     case WM_MOUSEMOVE: {
-        int t, c, wb;
+        int t, c, lb;
         bool p;
-        TabHit(GET_X_LPARAM(l), GET_Y_LPARAM(l), t, c, p, wb);
-        if (t != g_tabHover || c != g_tabHoverClose || p != g_tabPlusHover || wb != g_winBtnHover) {
-            g_tabHover = t; g_tabHoverClose = c; g_tabPlusHover = p; g_winBtnHover = wb;
+        TabHit(GET_X_LPARAM(l), GET_Y_LPARAM(l), t, c, p, lb);
+        if (t != g_tabHover || c != g_tabHoverClose || p != g_tabPlusHover || lb != g_winBtnHover) {
+            g_tabHover = t; g_tabHoverClose = c; g_tabPlusHover = p; g_winBtnHover = lb;
             InvalidateRect(h, nullptr, FALSE);
             TRACKMOUSEEVENT te{sizeof(te), TME_LEAVE, h, 0};
             TrackMouseEvent(&te);
@@ -2891,23 +3078,19 @@ LRESULT CALLBACK TabsProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         InvalidateRect(h, nullptr, FALSE);
         return 0;
     case WM_LBUTTONDOWN: {
-        int t, c, wb;
+        int t, c, lb;
         bool p;
-        TabHit(GET_X_LPARAM(l), GET_Y_LPARAM(l), t, c, p, wb);
-        if (wb == 1) { ShowWindow(g_frame, SW_MINIMIZE); return 0; }
-        if (wb == 2) { ShowWindow(g_frame, IsZoomed(g_frame) ? SW_RESTORE : SW_MAXIMIZE); return 0; }
-        if (wb == 3) { PostMessageW(g_frame, WM_CLOSE, 0, 0); return 0; }
-        if (wb == 4) {
+        TabHit(GET_X_LPARAM(l), GET_Y_LPARAM(l), t, c, p, lb);
+        if (lb == 4) {
             HMENU tm = CreatePopupMenu();
-            for (size_t i = 0; i < g_tabs.size(); i++) {
+            for (size_t i = 0; i < g_tabs.size(); i++)
                 AppendMenuW(tm, MF_STRING | (i == g_cur ? MF_CHECKED : 0), UINT_PTR(1000 + i), TabTitle(*g_tabs[i]).c_str());
-            }
-            RECT rChev, rMin, rMax, rClose;
-            RECT rc; GetClientRect(h, &rc);
-            WinCaptionRects(rc, rChev, rMin, rMax, rClose);
-            POINT spt{rChev.left, rChev.bottom};
+            std::vector<TabGeom> geo;
+            RECT plus, list;
+            TabLayout(geo, plus, list);
+            POINT spt{list.right, list.bottom};
             ClientToScreen(h, &spt);
-            int sel = TrackPopupMenu(tm, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY, spt.x, spt.y, 0, g_frame, nullptr);
+            int sel = TrackPopupMenu(tm, TPM_RETURNCMD | TPM_RIGHTALIGN | TPM_NONOTIFY, spt.x, spt.y, 0, g_frame, nullptr);
             DestroyMenu(tm);
             if (sel >= 1000 && size_t(sel - 1000) < g_tabs.size()) ActivateTab(size_t(sel - 1000));
             return 0;
@@ -2918,16 +3101,16 @@ LRESULT CALLBACK TabsProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     }
     case WM_LBUTTONDBLCLK: {
-        int t, c, wb;
+        int t, c, lb;
         bool p;
-        TabHit(GET_X_LPARAM(l), GET_Y_LPARAM(l), t, c, p, wb);
-        if (t < 0 && !p && wb == 0) NewTab();
+        TabHit(GET_X_LPARAM(l), GET_Y_LPARAM(l), t, c, p, lb);
+        if (t < 0 && !p && lb == 0) NewTab();
         return 0;
     }
     case WM_MBUTTONUP: {
-        int t, c, wb;
+        int t, c, lb;
         bool p;
-        TabHit(GET_X_LPARAM(l), GET_Y_LPARAM(l), t, c, p, wb);
+        TabHit(GET_X_LPARAM(l), GET_Y_LPARAM(l), t, c, p, lb);
         if (t >= 0) CloseTab(size_t(t));
         return 0;
     }
@@ -3028,6 +3211,7 @@ void ToggleConsole();
 void ShowAppMenu() {
     HMENU menu = CreatePopupMenu();
     AppendMenuW(menu, MF_STRING, CM_NEW_TAB, T(L"Yeni Sekme\tCtrl+T", L"New Tab\tCtrl+T"));
+    AppendMenuW(menu, MF_STRING, 2003, T(L"Ana Sayfa\tAlt+Home", L"Home\tAlt+Home"));
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, CM_FIND, T(L"Sayfada Bul…\tCtrl+F", L"Find in Page…\tCtrl+F"));
     AppendMenuW(menu, MF_STRING, CM_SHOT, T(L"Ekran Görüntüsü Kaydet\tCtrl+Shift+S", L"Save Screenshot\tCtrl+Shift+S"));
@@ -3035,10 +3219,16 @@ void ShowAppMenu() {
     AppendMenuW(menu, MF_STRING | (g_consoleVisible ? MF_CHECKED : 0), CM_CONSOLE, T(L"Geliştirici Konsolu\tF12", L"Developer Console\tF12"));
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING, 2001, T(L"Motor Bilgisi (MerEngine + merJS)", L"Engine Info (MerEngine + merJS)"));
+    {
+        bool yeni = upd::Get().state == upd::State::Available || upd::Get().state == upd::State::Ready;
+        std::wstring t = yeni ? T(L"merOS Shield Hakkında  ●  Güncelleme var", L"About merOS Shield  ●  Update available")
+                              : T(L"merOS Shield Hakkında / Güncelleme", L"About merOS Shield / Updates");
+        AppendMenuW(menu, MF_STRING, 2004, t.c_str());
+    }
     AppendMenuW(menu, MF_STRING, 2002, T(L"Dil: English / Türkçe Değiştir", L"Language: Switch English / Türkçe"));
     RECT br{};
     GetWindowRect(g_menuBtn ? g_menuBtn : g_frame, &br);
-    int cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTALIGN | TPM_TOPALIGN | TPM_NONOTIFY, br.right, br.bottom + 4, 0, g_frame, nullptr);
+    int cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN | TPM_NONOTIFY, br.left, br.bottom + 6, 0, g_frame, nullptr);
     DestroyMenu(menu);
     switch (cmd) {
     case CM_NEW_TAB: NewTab(); break;
@@ -3047,6 +3237,8 @@ void ShowAppMenu() {
     case CM_SOURCE: ViewSource(); break;
     case CM_CONSOLE: ToggleConsole(); break;
     case 2001: Navigate(L"about:engine", NavPush); break;
+    case 2004: Navigate(L"about:update", NavPush, nullptr, true); break;
+    case 2003: Navigate(L"about:home", NavPush); break;
     case 2002:
         i18n::SetCurrentLanguage(i18n::GetCurrentLanguage() == i18n::Language::English ? i18n::Language::Turkish : i18n::Language::English);
         InvalidateRect(g_addr, nullptr, TRUE);
@@ -3133,7 +3325,7 @@ LRESULT CALLBACK AddrProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, DWORD_PT
         FillRect(dc, &rc, g_brUrlBg);
         HGDIOBJ of = SelectObject(dc, g_uiFont);
         SetBkMode(dc, TRANSPARENT);
-        SetTextColor(dc, RGB(148, 163, 184));
+        SetTextColor(dc, Cr(g_th.muted));
         const wchar_t* cue = i18n::Get(i18n::StringId::SearchOrAddress);
         DrawTextW(dc, cue, -1, &rc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
         SelectObject(dc, of);
@@ -3143,150 +3335,113 @@ LRESULT CALLBACK AddrProc(HWND h, UINT m, WPARAM w, LPARAM l, UINT_PTR, DWORD_PT
     return DefSubclassProc(h, m, w, l);
 }
 
+int CurBlocked() {
+    PagePtr p = CurPage();
+    return p ? int(p->blocked.load()) : 0;
+}
+
 void PaintFrameChrome(HWND h) {
     PAINTSTRUCT ps;
     HDC wdc = BeginPaint(h, &ps);
     RECT rc;
     GetClientRect(h, &rc);
     float s = Scale();
-    int tabsH = int(42 * s), navH = int(42 * s), bmH = int(28 * s);
+    const ChromeTheme& th = g_th;
+    ChromeGeo g = Geo();
     bool showSb = ShouldShowStatusBar();
-    int sb = showSb ? int(22 * s) : 0;
-    int barBottom = tabsH + navH + bmH + (g_findVisible ? int(38 * s) : 0) + (g_hangVisible ? int(40 * s) : 0);
+    int sb = showSb ? int(24 * s) : 0;
+    int barBottom = BarBottom();
 
     if (ps.rcPaint.top < barBottom) {
         HDC dc = CreateCompatibleDC(wdc);
         HBITMAP bmp = CreateCompatibleBitmap(wdc, rc.right, barBottom);
         HGDIOBJ oldBmp = SelectObject(dc, bmp);
         RECT bandRc{0, 0, rc.right, barBottom};
-
         if (ID2D1DCRenderTarget* rt = BindChromeDC(dc, bandRc)) {
             rt->BeginDraw();
+            rt->Clear(D2DCol(th.bg));
 
-            // merOS Shield Siber-Kayrak Arac Cubugu (#161E2E)
-            ID2D1SolidColorBrush* navBr = nullptr;
-            if (SUCCEEDED(rt->CreateSolidColorBrush(D2DCol(0x161E2E), &navBr)) && navBr) {
-                rt->FillRectangle(D2D1::RectF(0, float(tabsH), float(rc.right), float(barBottom)), navBr);
-                navBr->Release();
-            }
+            // gezinme kapsulu
+            D2D1_RECT_F cap = RF(g_navCapsule);
+            FillRR(rt, cap, (cap.bottom - cap.top) / 2, th.surface);
+            StrokeRR(rt, D2D1::RectF(cap.left + 0.5f, cap.top + 0.5f, cap.right - 0.5f, cap.bottom - 0.5f), (cap.bottom - cap.top) / 2, th.line, 1.f);
 
-            // Stadyum/Hap Adres Cubugu (#0E1420)
-            D2D1_RECT_F pf = D2D1::RectF(float(g_urlPillRect.left) + 0.5f, float(g_urlPillRect.top) + 0.5f,
-                                         float(g_urlPillRect.right) - 0.5f, float(g_urlPillRect.bottom) - 0.5f);
-            float pillRad = (pf.bottom - pf.top) * 0.5f;
-            D2D1_ROUNDED_RECT pillRR = D2D1::RoundedRect(pf, pillRad, pillRad);
+            // adres alani
+            D2D1_RECT_F pf = RF(g_urlPillRect);
+            float prad = 12.f * s;
+            FillRR(rt, pf, prad, th.surface);
+            if (g_addrFocused) StrokeRR(rt, D2D1::RectF(pf.left + 1, pf.top + 1, pf.right - 1, pf.bottom - 1), prad - 1, th.accent, 2.f * s);
+            else StrokeRR(rt, D2D1::RectF(pf.left + 0.5f, pf.top + 0.5f, pf.right - 0.5f, pf.bottom - 0.5f), prad, th.line, 1.f);
 
-            ID2D1SolidColorBrush* urlBgBr = nullptr;
-            if (SUCCEEDED(rt->CreateSolidColorBrush(D2DCol(0x0E1420), &urlBgBr)) && urlBgBr) {
-                rt->FillRoundedRectangle(pillRR, urlBgBr);
-                urlBgBr->Release();
-            }
-
-            ID2D1SolidColorBrush* urlBdBr = nullptr;
-            uint32_t bdCol = g_addrFocused ? 0x38BDF8 : 0x28354C;
-            if (SUCCEEDED(rt->CreateSolidColorBrush(D2DCol(bdCol), &urlBdBr)) && urlBdBr) {
-                rt->DrawRoundedRectangle(pillRR, urlBdBr, g_addrFocused ? 1.8f * s : 1.0f);
-                urlBdBr->Release();
-            }
-
-            // Adres cubugu sol ic rozeti: merOS Shield Guvenlik Kapsulu ([Kalkan HTTPS / merOS])
+            // guvenlik simgesi: merOS (dahili) / kilit (HTTPS) / uyari (HTTP) / dosya
             std::wstring secTxt(32, L'\0');
             secTxt.resize(size_t(GetWindowTextW(g_sec, &secTxt[0], 32)));
-            bool isHttps = secTxt.find(L"HTTPS") != std::wstring::npos;
-            bool isHttp  = secTxt.find(L"HTTP") != std::wstring::npos && !isHttps;
-            uint32_t shieldHex = isHttps ? 0x34D399 : isHttp ? 0xF87171 : 0x38BDF8;
-            const wchar_t* badgeWord = isHttps ? L"HTTPS" : isHttp ? L"HTTP" : L"merOS";
+            float scx = (g_secIconRect.left + g_secIconRect.right) / 2.f + 2.f * s, scy = (pf.top + pf.bottom) / 2;
+            if (secTxt.find(L"HTTPS") != std::wstring::npos) PaintIcon(rt, CiLock, scx, scy, 17.f * s, th.ok, 2.f);
+            else if (secTxt.find(L"HTTP") != std::wstring::npos) PaintIcon(rt, CiWarn, scx, scy, 18.f * s, th.danger, 2.f);
+            else if (secTxt.find(L"merOS") != std::wstring::npos || secTxt.empty()) DrawLogo(rt, scx - 9.f * s, scy - 9.f * s, 18.f * s);
+            else PaintIcon(rt, CiFile, scx, scy, 17.f * s, th.muted, 1.8f);
 
-            D2D1_RECT_F badgePill = D2D1::RectF(pf.left + 4.0f * s, pf.top + 4.0f * s, pf.left + 74.0f * s, pf.bottom - 4.0f * s);
-            float bpRad = (badgePill.bottom - badgePill.top) * 0.5f;
-            ID2D1SolidColorBrush* bpBr = nullptr;
-            if (SUCCEEDED(rt->CreateSolidColorBrush(D2DCol(0x182234), &bpBr)) && bpBr) {
-                rt->FillRoundedRectangle(D2D1::RoundedRect(badgePill, bpRad, bpRad), bpBr);
-                bpBr->Release();
-            }
-            float pyMid = (pf.top + pf.bottom) * 0.5f;
-            DrawShieldVectorD2D(rt, badgePill.left + 13.0f * s, pyMid, 6.2f * s, D2DCol(shieldHex), 1.5f * s);
-            DrawD2DText(rt, badgeWord, D2D1::RectF(badgePill.left + 23.0f * s, badgePill.top, badgePill.right - 4.0f * s, badgePill.bottom),
-                        11.0f * s, D2DCol(shieldHex), DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING, false);
+            // Kalkan sayaci: bu sayfada engellenen izleyici/reklam istekleri
+            int blocked = CurBlocked();
+            g_shownBlocked = blocked;
+            D2D1_RECT_F chip = RF(g_shieldChip);
+            float crad = (chip.bottom - chip.top) / 2;
+            FillRR(rt, chip, crad, blocked > 0 ? th.accentSoft : th.hover);
+            uint32_t chipFg = blocked > 0 ? th.accent : th.muted;
+            PaintIcon(rt, CiShield, chip.left + 14.f * s, (chip.top + chip.bottom) / 2, 15.f * s, chipFg, 2.f);
+            std::wstring num = blocked > 999 ? L"999+" : std::to_wstring(blocked);
+            DrawD2DText(rt, num, D2D1::RectF(chip.left + 24.f * s, chip.top, chip.right - 6.f * s, chip.bottom), 12.f * s, D2DCol(chipFg),
+                        DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, false);
 
-            // Yer İmleri Cubugu (Bookmarks Bar)
-            int bmTop = tabsH + navH;
-            std::vector<RECT> bmRects;
-            GetBookmarkRects(rc.right, s, bmTop, bmH, bmRects);
-            for (size_t i = 0; i < bmRects.size(); i++) {
-                RECT br = bmRects[i];
-                D2D1_RECT_F brf = D2D1::RectF(float(br.left), float(br.top), float(br.right), float(br.bottom));
-                if (int(i) == g_bmHover) {
-                    ID2D1SolidColorBrush* hBr = nullptr;
-                    if (SUCCEEDED(rt->CreateSolidColorBrush(D2DCol(0x222E44), &hBr)) && hBr) {
-                        rt->FillRoundedRectangle(D2D1::RoundedRect(brf, 6.0f * s, 6.0f * s), hBr);
-                        hBr->Release();
-                    }
+            // pencere dugmeleri
+            auto capBtn = [&](const RECT& r, int id, int icon) {
+                D2D1_RECT_F f = RF(r);
+                bool hov = g_capHover == id;
+                if (hov) {
+                    D2Brush hb(rt, id == 3 ? 0xE81123 : th.hover);
+                    if (hb.b) rt->FillRectangle(f, hb.b);
                 }
-                float bx = brf.left + 6.0f * s, by = (brf.top + brf.bottom) * 0.5f - 7.5f * s, bs = 15.0f * s;
-                D2D1_RECT_F icoRf = D2D1::RectF(bx, by, bx + bs, by + bs);
-                ID2D1SolidColorBrush* icoBr = nullptr;
-                if (SUCCEEDED(rt->CreateSolidColorBrush(D2DCol(kBookmarks[i].color), &icoBr)) && icoBr) {
-                    rt->FillRoundedRectangle(D2D1::RoundedRect(icoRf, 4.0f * s, 4.0f * s), icoBr);
-                    icoBr->Release();
-                }
-                DrawD2DText(rt, kBookmarks[i].badge, icoRf, 9.0f * s, D2DCol(0xFFFFFF), DWRITE_FONT_WEIGHT_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER, false);
+                PaintIcon(rt, icon, (f.left + f.right) / 2, (f.top + f.bottom) / 2, 16.f * s, hov && id == 3 ? 0xFFFFFF : th.icon, 1.6f);
+            };
+            capBtn(g_capMin, 1, CiMin);
+            capBtn(g_capMax, 2, IsZoomed(h) ? CiRestore : CiMax);
+            capBtn(g_capClose, 3, CiClose);
 
-                const wchar_t* lbl = T(kBookmarks[i].titleTr, kBookmarks[i].titleEn);
-                D2D1_RECT_F lblRf = D2D1::RectF(bx + bs + 6.0f * s, brf.top, brf.right - 4.0f * s, brf.bottom);
-                DrawD2DText(rt, lbl, lblRf, 11.5f * s, D2DCol(0xCBD5E1), DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING, false);
-            }
-
-            int yCur = bmTop + bmH;
+            int yCur = g.navH + g.tabsH;
             if (g_findVisible) {
-                int findH = int(38 * s);
+                int findH = int(42 * s);
+                D2Brush fb(rt, th.bg);
                 RECT feRc{};
                 GetWindowRect(g_findEdit, &feRc);
                 MapWindowPoints(nullptr, h, reinterpret_cast<LPPOINT>(&feRc), 2);
-                InflateRect(&feRc, int(6 * s), int(4 * s));
-                D2D1_RECT_F fef = D2D1::RectF(float(feRc.left), float(feRc.top), float(feRc.right), float(feRc.bottom));
-                ID2D1SolidColorBrush* fbBr = nullptr;
-                if (SUCCEEDED(rt->CreateSolidColorBrush(D2DCol(0x0E1420), &fbBr)) && fbBr) {
-                    rt->FillRoundedRectangle(D2D1::RoundedRect(fef, 6.0f * s, 6.0f * s), fbBr);
-                    fbBr->Release();
-                }
-                ID2D1SolidColorBrush* fbdBr = nullptr;
-                if (SUCCEEDED(rt->CreateSolidColorBrush(D2DCol(0x334155), &fbdBr)) && fbdBr) {
-                    rt->DrawRoundedRectangle(D2D1::RoundedRect(fef, 6.0f * s, 6.0f * s), fbdBr, 1.0f);
-                    fbdBr->Release();
-                }
+                D2D1_RECT_F fef = D2D1::RectF(float(feRc.left) - 12.f * s, float(yCur) + 6.f * s, float(feRc.right) + 12.f * s, float(yCur) + 36.f * s);
+                FillRR(rt, fef, (fef.bottom - fef.top) / 2, th.surface);
+                StrokeRR(rt, fef, (fef.bottom - fef.top) / 2, th.line, 1.f);
+                D2Brush ln(rt, th.line);
+                if (ln.b) rt->DrawLine(D2D1::Point2F(0, float(yCur + findH) - 0.5f), D2D1::Point2F(float(rc.right), float(yCur + findH) - 0.5f), ln.b, 1.f);
                 yCur += findH;
             }
             if (g_hangVisible) {
-                int hangH = int(40 * s);
-                ID2D1SolidColorBrush* hBr = nullptr;
-                if (SUCCEEDED(rt->CreateSolidColorBrush(D2DCol(0x441C14), &hBr)) && hBr) {
-                    rt->FillRectangle(D2D1::RectF(0, float(yCur), float(rc.right), float(yCur + hangH)), hBr);
-                    hBr->Release();
-                }
+                int hangH = int(44 * s);
+                D2Brush hb(rt, th.hangBg);
+                if (hb.b) rt->FillRectangle(D2D1::RectF(0, float(yCur), float(rc.right), float(yCur + hangH)), hb.b);
+                PaintIcon(rt, CiWarn, float(g.pad) + 14.f * s, float(yCur) + hangH / 2.f, 18.f * s, th.warn, 2.f);
                 yCur += hangH;
             }
-
-            ID2D1SolidColorBrush* botBr = nullptr;
-            if (SUCCEEDED(rt->CreateSolidColorBrush(D2DCol(0x0B0F17), &botBr)) && botBr) {
-                rt->DrawLine(D2D1::Point2F(0, float(barBottom) - 0.5f), D2D1::Point2F(float(rc.right), float(barBottom) - 0.5f), botBr, 1.0f);
-                botBr->Release();
-            }
-
             rt->EndDraw();
         }
-
-        BitBlt(wdc, 0, tabsH, rc.right, barBottom - tabsH, dc, 0, tabsH, SRCCOPY);
+        BitBlt(wdc, 0, 0, rc.right, g.navH, dc, 0, 0, SRCCOPY);
+        int below = g.navH + g.tabsH;
+        if (barBottom > below) BitBlt(wdc, 0, below, rc.right, barBottom - below, dc, 0, below, SRCCOPY);
         SelectObject(dc, oldBmp);
         DeleteObject(bmp);
         DeleteDC(dc);
     }
-
     if (showSb) {
         RECT sbRc{0, rc.bottom - sb, rc.right, rc.bottom};
         FillRect(wdc, &sbRc, g_brStatusBg);
     }
-
     EndPaint(h, &ps);
 }
 
@@ -3294,154 +3449,80 @@ void DrawModernButton(const DRAWITEMSTRUCT* dis) {
     HDC dc = dis->hDC;
     RECT rc = dis->rcItem;
     float s = Scale();
+    const ChromeTheme& th = g_th;
     bool disabled = (dis->itemState & ODS_DISABLED) != 0;
-    bool pressed  = (dis->itemState & ODS_SELECTED) != 0;
-    bool hovered  = GetPropW(dis->hwndItem, L"merHover") != nullptr;
+    bool pressed = (dis->itemState & ODS_SELECTED) != 0;
+    bool hovered = GetPropW(dis->hwndItem, L"merHover") != nullptr;
     int id = int(dis->CtlID);
-
     ID2D1DCRenderTarget* rt = BindChromeDC(dc, rc);
     if (!rt) return;
     rt->BeginDraw();
+    bool inCapsule = id == ID_BACK || id == ID_FWD || id == ID_RELOAD || id == ID_HOME;
+    bool hangBtn = id == ID_HANG_WAIT || id == ID_HANG_STOP;
+    rt->Clear(D2DCol(inCapsule ? th.surface : hangBtn ? th.hangBg : th.bg));
+    D2D1_RECT_F f = D2D1::RectF(0, 0, float(rc.right - rc.left), float(rc.bottom - rc.top));
+    float cx = (f.left + f.right) / 2, cy = (f.top + f.bottom) / 2;
+    uint32_t fg = disabled ? th.muted : th.icon;
+    float fgA = disabled ? 0.45f : 1.f;
+    auto hoverDisc = [&](float inset) {
+        if (disabled || !(hovered || pressed)) return;
+        D2D1_RECT_F r = D2D1::RectF(f.left + inset, f.top + inset, f.right - inset, f.bottom - inset);
+        FillRR(rt, r, (r.bottom - r.top) / 2, pressed ? th.press : th.hover);
+    };
 
-    uint32_t bgHex = (id == ID_HANG_WAIT || id == ID_HANG_STOP) ? 0x441C14 : 0x161E2E;
-    ID2D1SolidColorBrush* bgBr = nullptr;
-    if (SUCCEEDED(rt->CreateSolidColorBrush(D2DCol(bgHex), &bgBr)) && bgBr) {
-        rt->FillRectangle(D2D1::RectF(0, 0, float(rc.right), float(rc.bottom)), bgBr);
-        bgBr->Release();
-    }
-
-    bool drawPill = (!disabled && (hovered || pressed)) || id == ID_HANG_WAIT || id == ID_HANG_STOP;
-    if (drawPill) {
-        uint32_t pillHex = pressed ? 0x2D3B54 : hovered ? 0x222E44 : 0x1E293B;
-        ID2D1SolidColorBrush* pBr = nullptr;
-        if (SUCCEEDED(rt->CreateSolidColorBrush(D2DCol(pillHex), &pBr)) && pBr) {
-            D2D1_RECT_F rf = D2D1::RectF(1.0f, 1.0f, float(rc.right) - 1.0f, float(rc.bottom) - 1.0f);
-            rt->FillRoundedRectangle(D2D1::RoundedRect(rf, 7.0f * s, 7.0f * s), pBr);
-            pBr->Release();
+    if (id == ID_MENU) {
+        // merOS logosu: uygulama menusu
+        float sz = f.bottom - f.top - (hovered || pressed ? 2.f : 4.f) * s;
+        DrawLogo(rt, cx - sz / 2, cy - sz / 2, sz);
+    } else if (inCapsule) {
+        hoverDisc(3.f * s);
+        int icon = id == ID_BACK ? CiBack : id == ID_FWD ? CiFwd : id == ID_RELOAD ? CiReload : CiHome;
+        PaintIcon(rt, icon, cx, cy, 19.f * s, fg, 1.9f, fgA);
+    } else if (id == ID_JS) {
+        // JS anahtari: acikken vurgu rengi, kapaliyken cizgili
+        D2D1_RECT_F r = D2D1::RectF(f.left + 2.f * s, f.top + 4.f * s, f.right - 2.f * s, f.bottom - 4.f * s);
+        float rad = (r.bottom - r.top) / 2;
+        if (g_jsEnabled) FillRR(rt, r, rad, hovered ? th.press : th.accentSoft);
+        else {
+            if (hovered) FillRR(rt, r, rad, th.hover);
+            StrokeRR(rt, r, rad, th.line, 1.2f * s);
         }
-    }
-
-    uint32_t fgHex = disabled ? 0x475569 : 0xE2E8F0;
-    D2D1_RECT_F fullRf = D2D1::RectF(0, 0, float(rc.right), float(rc.bottom));
-
-    // Windows 11 Segoe Fluent Icons / Segoe MDL2 Assets ile saat yonunde dogal, kusursuz vektor ikonlar
-    if (g_hasFluentFont && (id == ID_BACK || id == ID_FWD || id == ID_RELOAD || id == ID_HOME)) {
-        const wchar_t* glyph = L"\uE72B";
-        if (id == ID_FWD) glyph = L"\uE72A";
-        else if (id == ID_RELOAD) glyph = L"\uE72C";
-        else if (id == ID_HOME) glyph = L"\uE80F";
-        DrawD2DText(rt, glyph, fullRf, 14.5f * s, D2DCol(fgHex), DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER, false, g_fluentFontName);
-        rt->EndDraw();
-        return;
-    }
-
-    ID2D1SolidColorBrush* fgBr = nullptr;
-    if (SUCCEEDED(rt->CreateSolidColorBrush(D2DCol(fgHex), &fgBr)) && fgBr) {
-        float cx = float(rc.right) * 0.5f, cy = float(rc.bottom) * 0.5f;
-        float sw = 1.65f * s;
-        float d = 6.2f * s;
-
-        if (id == ID_BACK) {
-            rt->DrawLine(D2D1::Point2F(cx + d, cy), D2D1::Point2F(cx - d, cy), fgBr, sw, g_roundStroke);
-            rt->DrawLine(D2D1::Point2F(cx - 0.5f * s, cy - d), D2D1::Point2F(cx - d, cy), fgBr, sw, g_roundStroke);
-            rt->DrawLine(D2D1::Point2F(cx - d, cy), D2D1::Point2F(cx - 0.5f * s, cy + d), fgBr, sw, g_roundStroke);
-        } else if (id == ID_FWD) {
-            rt->DrawLine(D2D1::Point2F(cx - d, cy), D2D1::Point2F(cx + d, cy), fgBr, sw, g_roundStroke);
-            rt->DrawLine(D2D1::Point2F(cx + 0.5f * s, cy - d), D2D1::Point2F(cx + d, cy), fgBr, sw, g_roundStroke);
-            rt->DrawLine(D2D1::Point2F(cx + d, cy), D2D1::Point2F(cx + 0.5f * s, cy + d), fgBr, sw, g_roundStroke);
-        } else if (id == ID_RELOAD) {
-            // Saat yonunde dogru 270 derece yay (sag-alttan baslayip saat yonunde sag-uste)
-            if (g_chromeD2D) {
-                ID2D1PathGeometry* pg = nullptr;
-                if (SUCCEEDED(g_chromeD2D->CreatePathGeometry(&pg)) && pg) {
-                    ID2D1GeometrySink* sk = nullptr;
-                    if (SUCCEEDED(pg->Open(&sk)) && sk) {
-                        float r = 6.2f * s;
-                        float aStart = 0.55f;  // ~31 derece (sag-alt)
-                        float aEnd   = -0.55f; // ~-31 derece (sag-ust)
-                        D2D1_POINT_2F pStart = D2D1::Point2F(cx + r * std::cos(aStart), cy + r * std::sin(aStart));
-                        D2D1_POINT_2F pEnd   = D2D1::Point2F(cx + r * std::cos(aEnd),   cy + r * std::sin(aEnd));
-                        sk->BeginFigure(pStart, D2D1_FIGURE_BEGIN_HOLLOW);
-                        sk->AddArc(D2D1::ArcSegment(pEnd, D2D1::SizeF(r, r), 0.0f, D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_LARGE));
-                        sk->EndFigure(D2D1_FIGURE_END_OPEN);
-                        sk->Close();
-                        sk->Release();
-                        rt->DrawGeometry(pg, fgBr, sw, g_roundStroke);
-                        rt->DrawLine(D2D1::Point2F(pEnd.x - 3.8f * s, pEnd.y - 0.4f * s), pEnd, fgBr, sw, g_roundStroke);
-                        rt->DrawLine(D2D1::Point2F(pEnd.x + 0.2f * s, pEnd.y - 3.8f * s), pEnd, fgBr, sw, g_roundStroke);
-                    }
-                    pg->Release();
-                }
-            }
-        } else if (id == ID_HOME) {
-            float r = 6.5f * s;
-            rt->DrawLine(D2D1::Point2F(cx - r, cy - 0.5f * s), D2D1::Point2F(cx, cy - r), fgBr, sw, g_roundStroke);
-            rt->DrawLine(D2D1::Point2F(cx, cy - r), D2D1::Point2F(cx + r, cy - 0.5f * s), fgBr, sw, g_roundStroke);
-            rt->DrawLine(D2D1::Point2F(cx - r * 0.72f, cy - 1.0f * s), D2D1::Point2F(cx - r * 0.72f, cy + r * 0.85f), fgBr, sw, g_roundStroke);
-            rt->DrawLine(D2D1::Point2F(cx + r * 0.72f, cy - 1.0f * s), D2D1::Point2F(cx + r * 0.72f, cy + r * 0.85f), fgBr, sw, g_roundStroke);
-            rt->DrawLine(D2D1::Point2F(cx - r * 0.72f, cy + r * 0.85f), D2D1::Point2F(cx + r * 0.72f, cy + r * 0.85f), fgBr, sw, g_roundStroke);
-        } else if (id == ID_JS) {
-            DrawShieldVectorD2D(rt, cx, cy, 6.8f * s, D2DCol(g_jsEnabled ? 0xE2E8F0 : 0x64748B), sw);
-            ID2D1SolidColorBrush* dotBr = nullptr;
-            uint32_t dotCol = g_jsEnabled ? 0x10B981 : 0xEF4444;
-            if (SUCCEEDED(rt->CreateSolidColorBrush(D2DCol(dotCol), &dotBr)) && dotBr) {
-                rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx + 5.5f * s, cy + 5.5f * s), 3.0f * s, 3.0f * s), dotBr);
-                dotBr->Release();
-            }
-        } else if (id == ID_CONSOLE) {
-            D2D1_RECT_F tr = D2D1::RectF(cx - 6.8f * s, cy - 5.5f * s, cx + 6.8f * s, cy + 5.5f * s);
-            rt->DrawRoundedRectangle(D2D1::RoundedRect(tr, 2.5f * s, 2.5f * s), fgBr, 1.4f * s);
-            rt->DrawLine(D2D1::Point2F(cx - 3.6f * s, cy - 2.0f * s), D2D1::Point2F(cx - 1.0f * s, cy), fgBr, 1.3f * s, g_roundStroke);
-            rt->DrawLine(D2D1::Point2F(cx - 1.0f * s, cy), D2D1::Point2F(cx - 3.6f * s, cy + 2.0f * s), fgBr, 1.3f * s, g_roundStroke);
-            rt->DrawLine(D2D1::Point2F(cx + 0.5f * s, cy + 2.2f * s), D2D1::Point2F(cx + 3.6f * s, cy + 2.2f * s), fgBr, 1.3f * s, g_roundStroke);
-            if (g_consoleVisible.load()) {
-                ID2D1SolidColorBrush* dotBr = nullptr;
-                if (SUCCEEDED(rt->CreateSolidColorBrush(D2DCol(0x38BDF8), &dotBr)) && dotBr) {
-                    rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx + 5.8f * s, cy + 5.8f * s), 2.8f * s, 2.8f * s), dotBr);
-                    dotBr->Release();
-                }
-            }
-        } else if (id == ID_MENU) {
-            float w2 = 6.2f * s, gap = 4.2f * s;
-            rt->DrawLine(D2D1::Point2F(cx - w2, cy - gap), D2D1::Point2F(cx + w2, cy - gap), fgBr, sw, g_roundStroke);
-            rt->DrawLine(D2D1::Point2F(cx - w2, cy),       D2D1::Point2F(cx + w2, cy),       fgBr, sw, g_roundStroke);
-            rt->DrawLine(D2D1::Point2F(cx - w2, cy + gap), D2D1::Point2F(cx + w2, cy + gap), fgBr, sw, g_roundStroke);
-        } else if (id == ID_FIND_PREV) {
-            float r = 4.2f * s;
-            rt->DrawLine(D2D1::Point2F(cx - r, cy + r * 0.5f), D2D1::Point2F(cx, cy - r * 0.5f), fgBr, sw, g_roundStroke);
-            rt->DrawLine(D2D1::Point2F(cx, cy - r * 0.5f), D2D1::Point2F(cx + r, cy + r * 0.5f), fgBr, sw, g_roundStroke);
-        } else if (id == ID_FIND_NEXT) {
-            float r = 4.2f * s;
-            rt->DrawLine(D2D1::Point2F(cx - r, cy - r * 0.5f), D2D1::Point2F(cx, cy + r * 0.5f), fgBr, sw, g_roundStroke);
-            rt->DrawLine(D2D1::Point2F(cx, cy + r * 0.5f), D2D1::Point2F(cx + r, cy - r * 0.5f), fgBr, sw, g_roundStroke);
-        } else if (id == ID_FIND_CLOSE) {
-            float r = 4.2f * s;
-            rt->DrawLine(D2D1::Point2F(cx - r, cy - r), D2D1::Point2F(cx + r, cy + r), fgBr, sw, g_roundStroke);
-            rt->DrawLine(D2D1::Point2F(cx + r, cy - r), D2D1::Point2F(cx - r, cy + r), fgBr, sw, g_roundStroke);
-        } else {
-            std::wstring txt = WindowText(dis->hwndItem);
-            DrawD2DText(rt, txt, fullRf, 12.0f * s, D2DCol(fgHex),
-                        DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER, false);
+        uint32_t c = g_jsEnabled ? th.accent : th.muted;
+        D2Brush dot(rt, g_jsEnabled ? th.ok : th.danger);
+        if (dot.b) rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(r.left + 13.f * s, cy), 3.5f * s, 3.5f * s), dot.b);
+        DrawD2DText(rt, L"JS", D2D1::RectF(r.left + 18.f * s, r.top, r.right - 6.f * s, r.bottom), 12.f * s, D2DCol(c), DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                    DWRITE_TEXT_ALIGNMENT_CENTER, false);
+    } else if (id == ID_CONSOLE_BTN) {
+        if (g_consoleVisible.load()) FillRR(rt, D2D1::RectF(f.left + 2.f * s, f.top + 2.f * s, f.right - 2.f * s, f.bottom - 2.f * s), (f.bottom - f.top) / 2 - 2.f * s, th.accentSoft);
+        hoverDisc(2.f * s);
+        PaintIcon(rt, CiConsole, cx, cy, 19.f * s, g_consoleVisible.load() ? th.accent : fg, 1.7f);
+    } else if (id == ID_FIND_PREV || id == ID_FIND_NEXT || id == ID_FIND_CLOSE) {
+        hoverDisc(2.f * s);
+        PaintIcon(rt, id == ID_FIND_PREV ? CiUp : id == ID_FIND_NEXT ? CiDown : CiClose, cx, cy, 16.f * s, fg, 2.f);
+    } else if (hangBtn) {
+        D2D1_RECT_F r = D2D1::RectF(f.left + 1, f.top + 1, f.right - 1, f.bottom - 1);
+        float rad = (r.bottom - r.top) / 2;
+        bool stop = id == ID_HANG_STOP;
+        if (stop) FillRR(rt, r, rad, th.danger, hovered ? 0.9f : 1.f);
+        else {
+            FillRR(rt, r, rad, hovered ? th.hover : th.surface);
+            StrokeRR(rt, r, rad, th.line, 1.f);
         }
-        fgBr->Release();
+        DrawD2DText(rt, WindowText(dis->hwndItem), r, 12.5f * s, D2DCol(stop ? 0xFFFFFF : th.text), DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                    DWRITE_TEXT_ALIGNMENT_CENTER, false);
+    } else {
+        hoverDisc(1.f);
+        DrawD2DText(rt, WindowText(dis->hwndItem), f, 12.f * s, D2DCol(th.text), DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_TEXT_ALIGNMENT_CENTER, false);
     }
-
     rt->EndDraw();
 }
 
-int HitBookmark(HWND h, int x, int y) {
-    RECT rc;
-    GetClientRect(h, &rc);
-    float s = Scale();
-    int bmTop = int(42 * s) + int(42 * s), bmH = int(28 * s);
-    if (y < bmTop || y >= bmTop + bmH) return -1;
-    std::vector<RECT> bmRects;
-    GetBookmarkRects(rc.right, s, bmTop, bmH, bmRects);
+int CaptionHit(int x, int y) {
     POINT pt{x, y};
-    for (size_t i = 0; i < bmRects.size(); i++) {
-        if (PtInRect(&bmRects[i], pt)) return int(i);
-    }
-    return -1;
+    if (PtInRect(&g_capMin, pt)) return 1;
+    if (PtInRect(&g_capMax, pt)) return 2;
+    if (PtInRect(&g_capClose, pt)) return 3;
+    return 0;
 }
 
 LRESULT CALLBACK FrameProc(HWND h, UINT m, WPARAM w, LPARAM l) {
@@ -3485,59 +3566,46 @@ LRESULT CALLBACK FrameProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         POINT cpt = pt;
         ScreenToClient(h, &cpt);
-        int tabsH = int(42 * s);
-        if (cpt.y >= 0 && cpt.y < tabsH) return HTCAPTION;
+        if (CaptionHit(cpt.x, cpt.y)) return HTCLIENT;
+        ChromeGeo g = Geo();
+        if (cpt.y >= 0 && cpt.y < g.navH + g.tabsH) return HTCAPTION;   // bos cerceve alani: surukle / cift tikla buyut
         return HTCLIENT;
     }
     case WM_MOUSEMOVE: {
-        int bm = HitBookmark(h, GET_X_LPARAM(l), GET_Y_LPARAM(l));
-        if (bm != g_bmHover) {
-            g_bmHover = bm;
+        int c = CaptionHit(GET_X_LPARAM(l), GET_Y_LPARAM(l));
+        if (c != g_capHover) {
+            g_capHover = c;
             InvalidateRect(h, nullptr, FALSE);
             TRACKMOUSEEVENT te{sizeof(te), TME_LEAVE, h, 0};
             TrackMouseEvent(&te);
         }
-        if (bm >= 0) SetCursor(LoadCursor(nullptr, IDC_HAND));
         return 0;
     }
     case WM_MOUSELEAVE:
-        if (g_bmHover != -1) {
-            g_bmHover = -1;
-            InvalidateRect(h, nullptr, FALSE);
-        }
+        if (g_capHover) { g_capHover = 0; InvalidateRect(h, nullptr, FALSE); }
         return 0;
-    case WM_LBUTTONDOWN: {
-        int bm = HitBookmark(h, GET_X_LPARAM(l), GET_Y_LPARAM(l));
-        if (bm >= 0 && bm < kBookmarkCount) {
-            Navigate(kBookmarks[bm].url, NavPush, nullptr, true);
-            SetFocus(g_view.Hwnd());
-            return 0;
-        }
+    case WM_LBUTTONUP: {
+        int c = CaptionHit(GET_X_LPARAM(l), GET_Y_LPARAM(l));
+        if (c == 1) { ShowWindow(h, SW_MINIMIZE); return 0; }
+        if (c == 2) { ShowWindow(h, IsZoomed(h) ? SW_RESTORE : SW_MAXIMIZE); return 0; }
+        if (c == 3) { PostMessageW(h, WM_CLOSE, 0, 0); return 0; }
         break;
     }
-    case WM_MBUTTONUP: {
-        int bm = HitBookmark(h, GET_X_LPARAM(l), GET_Y_LPARAM(l));
-        if (bm >= 0 && bm < kBookmarkCount) {
-            OpenTab(kBookmarks[bm].url, false, true);
-            return 0;
+    case WM_SETTINGCHANGE:
+        // Windows acik/koyu tema degisti
+        if (l && lstrcmpiW(reinterpret_cast<const wchar_t*>(l), L"ImmersiveColorSet") == 0) {
+            bool dark = SystemPrefersDark();
+            if (dark != g_darkUi) {
+                ApplyChromeTheme(dark);
+                if (CurPage() && StartsWith(ToLower(CurPage()->Url()), L"about:")) Reload();   // dahili sayfa yeni temayla
+            }
         }
         break;
-    }
     case WM_CREATE: {
         g_frame = h;
-        if (g_brNavBg) DeleteObject(g_brNavBg);
-        if (g_brUrlBg) DeleteObject(g_brUrlBg);
-        if (g_brStatusBg) DeleteObject(g_brStatusBg);
-        if (g_brConBg) DeleteObject(g_brConBg);
-        g_brNavBg    = CreateSolidBrush(RGB(22, 30, 46));
-        g_brUrlBg    = CreateSolidBrush(RGB(14, 20, 32));
-        g_brStatusBg = CreateSolidBrush(RGB(14, 20, 32));
-        g_brConBg    = CreateSolidBrush(RGB(11, 15, 23));
-
         MARGINS margins{0, 0, 1, 0};
         DwmExtendFrameIntoClientArea(h, &margins);
-        BOOL darkMode = TRUE;
-        DwmSetWindowAttribute(h, 20 /*DWMWA_USE_IMMERSIVE_DARK_MODE*/, &darkMode, sizeof(darkMode));
+        ApplyChromeTheme(SystemPrefersDark());
 
         auto btn = [&](const wchar_t* t, int id) {
             HWND b = CreateWindowExW(0, L"BUTTON", t, WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 10, 10, h, HMENU(INT_PTR(id)), g_inst, nullptr);
@@ -3549,7 +3617,7 @@ LRESULT CALLBACK FrameProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         g_reload = btn(L"", ID_RELOAD);
         g_home = btn(L"", ID_HOME);
         g_js = btn(L"", ID_JS);
-        g_consoleBtn = btn(L"", ID_CONSOLE);
+        g_consoleBtn = btn(L"", ID_CONSOLE_BTN);
         g_menuBtn = btn(L"", ID_MENU);
         g_sec = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | SS_CENTER, 0, 0, 10, 10, h, HMENU(INT_PTR(ID_SEC)), g_inst, nullptr);
         g_addr = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 0, 0, 10, 10, h, HMENU(INT_PTR(ID_ADDR)), g_inst, nullptr);
@@ -3557,6 +3625,7 @@ LRESULT CALLBACK FrameProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         g_status = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | SS_LEFTNOWORDWRAP | SS_ENDELLIPSIS, 0, 0, 10, 10, h, HMENU(INT_PTR(ID_STATUS)), g_inst, nullptr);
         g_console = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL, 0, 0, 10, 10, h, HMENU(INT_PTR(ID_CONSOLE)), g_inst, nullptr);
         SendMessageW(g_console, EM_SETLIMITTEXT, 0, 0);
+        SendMessageW(g_console, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN, MAKELPARAM(10, 10));
         SetWindowSubclass(g_addr, AddrProc, 1, 0);
         g_tabsWnd = CreateWindowExW(0, L"merOSTabStrip", L"", WS_CHILD | WS_VISIBLE, 0, 0, 10, 10, h, nullptr, g_inst, nullptr);
         g_findEdit = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | ES_AUTOHSCROLL, 0, 0, 10, 10, h, HMENU(INT_PTR(ID_FIND_EDIT)), g_inst, nullptr);
@@ -3626,13 +3695,13 @@ LRESULT CALLBACK FrameProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_CTLCOLOREDIT: {
         HDC dc = HDC(w);
         if (HWND(l) == g_addr || HWND(l) == g_findEdit) {
-            SetTextColor(dc, RGB(248, 250, 252));
-            SetBkColor(dc, RGB(14, 20, 32));
+            SetTextColor(dc, Cr(g_th.text));
+            SetBkColor(dc, Cr(g_th.surface));
             return LRESULT(g_brUrlBg);
         }
         if (HWND(l) == g_console) {
-            SetTextColor(dc, RGB(226, 232, 240));
-            SetBkColor(dc, RGB(11, 15, 23));
+            SetTextColor(dc, Cr(g_th.consoleText));
+            SetBkColor(dc, Cr(g_th.consoleBg));
             return LRESULT(g_brConBg);
         }
         break;
@@ -3640,24 +3709,17 @@ LRESULT CALLBACK FrameProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_CTLCOLORSTATIC: {
         HDC dc = HDC(w);
         if (HWND(l) == g_console) {
-            SetTextColor(dc, RGB(226, 232, 240));
-            SetBkColor(dc, RGB(11, 15, 23));
+            SetTextColor(dc, Cr(g_th.consoleText));
+            SetBkColor(dc, Cr(g_th.consoleBg));
             return LRESULT(g_brConBg);
         }
         if (HWND(l) == g_hangText) {
-            SetTextColor(dc, RGB(254, 215, 170));
-            SetBkColor(dc, RGB(68, 28, 20));
-            SetBkMode(dc, OPAQUE);
-            static HBRUSH s_hangBr = CreateSolidBrush(RGB(68, 28, 20));
-            return LRESULT(s_hangBr);
+            SetTextColor(dc, Cr(g_th.hangText));
+            SetBkColor(dc, Cr(g_th.hangBg));
+            return LRESULT(g_brHang);
         }
-        if (HWND(l) == g_status) {
-            SetTextColor(dc, RGB(148, 163, 184));
-            SetBkColor(dc, RGB(14, 20, 32));
-            return LRESULT(g_brStatusBg);
-        }
-        SetTextColor(dc, RGB(203, 213, 225));
-        SetBkColor(dc, RGB(22, 30, 46));
+        SetTextColor(dc, Cr(g_th.muted));
+        SetBkColor(dc, Cr(g_th.bg));
         return LRESULT(g_brNavBg);
     }
     case WM_COMMAND:
@@ -3672,7 +3734,7 @@ LRESULT CALLBACK FrameProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         case ID_FWD: GoForward(); return 0;
         case ID_RELOAD: Reload(); return 0;
         case ID_HOME: Navigate(L"about:home", NavPush); return 0;
-        case ID_CONSOLE: ToggleConsole(); return 0;
+        case ID_CONSOLE_BTN: ToggleConsole(); return 0;
         case ID_MENU: ShowAppMenu(); return 0;
         case ID_JS:
             g_jsEnabled = !g_jsEnabled;
@@ -3692,6 +3754,7 @@ LRESULT CALLBACK FrameProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 if (hung != t->hungShown) { t->hungShown = hung; changed = true; }
             }
             if (changed) InvalidateTabs();
+            if (CurBlocked() != g_shownBlocked) InvalidateRect(h, &g_urlPillRect, FALSE);
             return 0;
         }
         KillTimer(h, w);
@@ -3707,7 +3770,8 @@ LRESULT CALLBACK FrameProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             }
             DestroyWindow(h);
         } else if (w == T_REFRESH && CurPage() && !CurPage()->refreshUrl.empty()) {
-            Navigate(CurPage()->refreshUrl, NavPush);
+            if (CurPage()->internal && CurPage()->refreshUrl == L"about:update") Navigate(L"about:update", NavReload, nullptr, true);
+            else Navigate(CurPage()->refreshUrl, NavPush);
         }
         return 0;
     case WM_APP_UI:
@@ -3786,7 +3850,90 @@ void HardenProcess() {
 
 } // namespace
 
+// ---------------- Cokme kaydi ----------------
+// Islenmemis istisnada exe'nin yanina merOS_cokme.txt (istisna kodu, adres, yigin: modul+ofset) ve
+// merOS_cokme.dmp (kucuk bellek dokumu) yazar. Gelistirici PDB ile tam yeri bulur.
+static wchar_t g_crashDir[MAX_PATH];
+static LONG WINAPI CrashFilter(EXCEPTION_POINTERS* ep) {
+    static volatile LONG once = 0;
+    if (InterlockedExchange(&once, 1)) return EXCEPTION_EXECUTE_HANDLER;
+    wchar_t path[MAX_PATH + 32];
+    swprintf(path, MAX_PATH + 32, L"%smerOS_cokme.txt", g_crashDir);
+    HANDLE f = CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f != INVALID_HANDLE_VALUE) {
+        char buf[512];
+        DWORD wr;
+        auto put = [&](const char* s) { WriteFile(f, s, DWORD(strlen(s)), &wr, nullptr); };
+        SYSTEMTIME t; GetLocalTime(&t);
+        snprintf(buf, sizeof buf, "merOS Shield cokme kaydi %04d-%02d-%02d %02d:%02d:%02d\r\nistisna: 0x%08lX  adres: %p  is parcacigi: %lu\r\n",
+                 t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond,
+                 (unsigned long)ep->ExceptionRecord->ExceptionCode, ep->ExceptionRecord->ExceptionAddress, (unsigned long)GetCurrentThreadId());
+        put(buf);
+        if (ep->ExceptionRecord->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && ep->ExceptionRecord->NumberParameters >= 2) {
+            snprintf(buf, sizeof buf, "erisim: %s 0x%llX\r\n", ep->ExceptionRecord->ExceptionInformation[0] ? "yazma" : "okuma",
+                     (unsigned long long)ep->ExceptionRecord->ExceptionInformation[1]);
+            put(buf);
+        }
+        put("yigin (modul+ofset):\r\n");
+        HANDLE proc = GetCurrentProcess(), th = GetCurrentThread();
+        SymInitialize(proc, nullptr, TRUE);
+        CONTEXT ctx = *ep->ContextRecord;
+        STACKFRAME64 sf = {};
+#if defined(_M_X64) || defined(__x86_64__)
+        DWORD mach = IMAGE_FILE_MACHINE_AMD64;
+        sf.AddrPC.Offset = ctx.Rip; sf.AddrFrame.Offset = ctx.Rbp; sf.AddrStack.Offset = ctx.Rsp;
+#else
+        DWORD mach = IMAGE_FILE_MACHINE_I386;
+        sf.AddrPC.Offset = ctx.Eip; sf.AddrFrame.Offset = ctx.Ebp; sf.AddrStack.Offset = ctx.Esp;
+#endif
+        sf.AddrPC.Mode = sf.AddrFrame.Mode = sf.AddrStack.Mode = AddrModeFlat;
+        for (int i = 0; i < 48; i++) {
+            if (!StackWalk64(mach, proc, th, &sf, &ctx, nullptr, SymFunctionTableAccess64, SymGetModuleBase64, nullptr)) break;
+            DWORD64 pc = sf.AddrPC.Offset;
+            if (!pc) break;
+            HMODULE mod = nullptr;
+            char mname[MAX_PATH] = "?";
+            if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)pc, &mod) && mod) {
+                char full[MAX_PATH];
+                if (GetModuleFileNameA(mod, full, MAX_PATH)) { const char* b = strrchr(full, '\\'); snprintf(mname, sizeof mname, "%s", b ? b + 1 : full); }
+            }
+            char symtxt[300] = "";
+            alignas(SYMBOL_INFO) char symbuf[sizeof(SYMBOL_INFO) + 256];
+            SYMBOL_INFO* si = reinterpret_cast<SYMBOL_INFO*>(symbuf);
+            si->SizeOfStruct = sizeof(SYMBOL_INFO); si->MaxNameLen = 255;
+            DWORD64 disp = 0;
+            if (SymFromAddr(proc, pc, &disp, si)) snprintf(symtxt, sizeof symtxt, "  %s+0x%llX", si->Name, (unsigned long long)disp);
+            IMAGEHLP_LINE64 ln = {}; ln.SizeOfStruct = sizeof ln; DWORD ldisp = 0;
+            char lntxt[300] = "";
+            if (SymGetLineFromAddr64(proc, pc, &ldisp, &ln)) snprintf(lntxt, sizeof lntxt, "  (%s:%lu)", ln.FileName, (unsigned long)ln.LineNumber);
+            snprintf(buf, sizeof buf, "  #%02d %s+0x%llX%s%s\r\n", i, mname, (unsigned long long)(mod ? pc - DWORD64(mod) : pc), symtxt, lntxt);
+            put(buf);
+        }
+        CloseHandle(f);
+    }
+    swprintf(path, MAX_PATH + 32, L"%smerOS_cokme.dmp", g_crashDir);
+    HANDLE d = CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (d != INVALID_HANDLE_VALUE) {
+        MINIDUMP_EXCEPTION_INFORMATION mi = {GetCurrentThreadId(), ep, FALSE};
+        MiniDumpWriteDump(GetCurrentProcess(), GetCurrentProcessId(), d, MINIDUMP_TYPE(MiniDumpWithThreadInfo | MiniDumpWithIndirectlyReferencedMemory), &mi, nullptr, nullptr);
+        CloseHandle(d);
+    }
+    // koyu, sakin bir bildirim (parlak hata ekrani yerine)
+    MessageBoxW(nullptr, L"merOS Shield beklenmedik bir hatayla kapandı.\n\nAyrıntılar exe'nin yanındaki merOS_cokme.txt dosyasına yazıldı.", L"merOS Shield", MB_OK | MB_ICONWARNING);
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+static void InstallCrashHandler() {
+    DWORD n = GetModuleFileNameW(nullptr, g_crashDir, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) { g_crashDir[0] = 0; }
+    else { wchar_t* s = wcsrchr(g_crashDir, L'\\'); if (s) s[1] = 0; else g_crashDir[0] = 0; }
+    SetUnhandledExceptionFilter(CrashFilter);
+    // yakalanmamis C++ istisnasi / abort da kayda dussun
+    std::set_terminate([]() { RaiseException(0xE0000ABCu, EXCEPTION_NONCONTINUABLE, 0, nullptr); std::abort(); });
+}
+
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int show) {
+    InstallCrashHandler();
+    upd::Init();
     HardenProcess();
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED); if (PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_TURKISH || PRIMARYLANGID(GetUserDefaultLangID()) == LANG_TURKISH) i18n::SetCurrentLanguage(i18n::Language::Turkish);
@@ -3860,6 +4007,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR cmd, int show) {
                              CW_USEDEFAULT, CW_USEDEFAULT, winW, winH, nullptr, nullptr, inst, nullptr);
     if (!h) return 1;
     ShowWindow(h, show);
+    upd::CheckAsync(true);   // arka planda sessiz denetim: yeni surum varsa menude isaret
     UpdateWindow(h);
     Navigate(start, NavPush, nullptr, true);
     for (auto& u : extraTabs) OpenTab(u, false, true);

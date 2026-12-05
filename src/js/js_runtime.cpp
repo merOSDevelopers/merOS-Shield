@@ -94,6 +94,8 @@ void Obj::Trace(std::vector<Cell*>& w) {
     for (auto& l : x->listeners) PushV(w, l.fn);
     if (x->arrayBufferObj) w.push_back(x->arrayBufferObj);
     if (x->coro) w.push_back(x->coro);
+    if (x->ptarget) w.push_back(x->ptarget);
+    if (x->phandler) w.push_back(x->phandler);
 }
 
 void Coro::Trace(std::vector<Cell*>& w) {
@@ -576,11 +578,19 @@ bool Runtime::InstanceOf(const Value& v, const Value& c) {
     if (!c.IsObj() || !c.o->IsCallable()) Throw(L"TypeError", L"Right-hand side of 'instanceof' is not callable");
     Obj* f = c.o;
     while (f->x && f->x->boundTarget) f = f->x->boundTarget;
+    // Symbol.hasInstance
+    if (!c.o->proxy) {
+        Value hi = Get(c, L"\x01Symbol.hasInstance");
+        if (hi.IsObj() && hi.o->IsCallable()) {
+            std::vector<Value> a{v};
+            return Truthy(Call(hi, c, a));
+        }
+    }
     if (!v.IsObj()) return false;
     Value p = Get(Value::O(f), L"prototype");
-    if (!p.IsObj()) return false;
+    if (!p.IsObj()) Throw(L"TypeError", L"Function has non-object prototype in instanceof check");
     int guard = 0;
-    for (Obj* o = v.o->proto; o && guard < 100000; o = o->proto, guard++) if (o == p.o) return true;
+    for (Obj* o = ProtoOf(v.o); o && guard < 100000; o = ProtoOf(o), guard++) if (o == p.o) return true;
     return false;
 }
 
@@ -621,6 +631,7 @@ static bool NumIndex(const Value& k, uint32_t& out) {
 static Value GetChain(Runtime& rt, Obj* start, const std::wstring& key, const Value& recv) {
     int guard = 0;
     for (Obj* p = start; p && guard < 100000; p = p->proto, guard++) {
+        if (p->proxy) return rt.ProxyGet(p, key, recv);
         if (p->cls == Cls::Array || p->cls == Cls::Arguments) {
             if (key == L"length") return Value::N(double(p->elems.size()));
             uint32_t idx;
@@ -695,7 +706,35 @@ static Value GetChain(Runtime& rt, Obj* start, const std::wstring& key, const Va
 
 Value Runtime::GetFrom(Obj* start, const std::wstring& key, const Value& recv) { return GetChain(*this, start, key, recv); }
 
+// Sinif ozel uyeleri ("\x03<sinif>#ad", js_parser.cpp PrivScope): yalnizca nesnenin KENDI ozelligi
+// (prototip zinciri ve Proxy tuzaklari yok); bulunamazsa TypeError (marka denetimi).
+static std::wstring PrivDisplay(const std::wstring& key) { size_t h = key.find(L'#'); return h == std::wstring::npos ? key : key.substr(h); }
+static Value PrivateGet(Runtime& rt, const Value& o, const std::wstring& key) {
+    Prop* p = o.IsObj() ? o.o->props.Find(key) : nullptr;
+    if (!p) rt.Throw(L"TypeError", L"Cannot read private member " + PrivDisplay(key) + L" from an object whose class did not declare it");
+    if (p->accessor) {
+        if (!p->getter) rt.Throw(L"TypeError", L"'" + PrivDisplay(key) + L"' was defined without a getter");
+        std::vector<Value> none;
+        return rt.Call(Value::O(p->getter), o, none);
+    }
+    return p->v;
+}
+static void PrivateSet(Runtime& rt, const Value& o, const std::wstring& key, const Value& v) {
+    Prop* p = o.IsObj() ? o.o->props.Find(key) : nullptr;
+    if (!p) rt.Throw(L"TypeError", L"Cannot write private member " + PrivDisplay(key) + L" to an object whose class did not declare it");
+    if (p->accessor) {
+        if (!p->setter) rt.Throw(L"TypeError", L"'" + PrivDisplay(key) + L"' was defined without a setter");
+        std::vector<Value> a{v};
+        rt.Call(Value::O(p->setter), o, a);
+        return;
+    }
+    if (!p->writable) rt.Throw(L"TypeError", L"Private method " + PrivDisplay(key) + L" is not writable");
+    p->v = v;
+}
+bool Runtime::IsPrivateKey(const std::wstring& k) { return !k.empty() && k[0] == L'\x03'; }
+
 Value Runtime::Get(const Value& o, const std::wstring& key) {
+    if (!key.empty() && key[0] == L'\x03') return PrivateGet(*this, o, key);
     switch (o.t) {
     case Value::Undef:
     case Value::Null:
@@ -735,9 +774,11 @@ static void ArraySetLength(Runtime& rt, Obj* a, const Value& v) {
 }
 
 void Runtime::Put(const Value& o, const std::wstring& key, const Value& v) {
+    if (!key.empty() && key[0] == L'\x03') { PrivateSet(*this, o, key, v); return; }
     if (o.IsNullish()) Throw(L"TypeError", L"Cannot set properties of " + std::wstring(o.t == Value::Undef ? L"undefined" : L"null") + L" (setting '" + key + L"')");
     if (!o.IsObj()) return;
     Obj* obj = o.o;
+    if (obj->proxy) { ProxySet(obj, key, v, o); return; }
     if (obj->frozen) return;
     if (obj->cls == Cls::Array) {
         if (key == L"length") { ArraySetLength(*this, obj, v); return; }
@@ -765,6 +806,7 @@ void Runtime::Put(const Value& o, const std::wstring& key, const Value& v) {
     if (exoticSet && obj->cls >= Cls::StyleDecl && obj->cls <= Cls::Storage && exoticSet(*this, obj, key, v)) return;
     int guard = 0;
     for (Obj* p = obj; p && guard < 100000; p = p->proto, guard++) {
+        if (p->proxy) { ProxySet(p, key, v, o); return; }
         if (Prop* pr = p->props.Find(key)) {
             if (pr->accessor) {
                 if (pr->setter) { std::vector<Value> a{v}; Call(Value::O(pr->setter), o, a); }
@@ -796,6 +838,12 @@ void Runtime::PutV(const Value& o, const Value& key, const Value& v) {
 }
 
 bool Runtime::HasOwn(Obj* o, const std::wstring& key) {
+    if (o->proxy) return !GetOwnPropDesc(o, key).IsUndef();
+    // islevlerin sanal kendi ozellikleri (tembel olusturulur)
+    if (o->cls == Cls::Function && o->x) {
+        if (key == L"name" || key == L"length") return true;
+        if (key == L"prototype" && o->x->fn && o->x->ctor) return true;
+    }
     if (o->cls == Cls::Array || o->cls == Cls::Arguments) {
         if (key == L"length") return true;
         uint32_t idx;
@@ -824,6 +872,7 @@ bool Runtime::HasOwn(Obj* o, const std::wstring& key) {
 bool Runtime::HasProperty(Obj* o, const std::wstring& key) {
     int guard = 0;
     for (Obj* p = o; p && guard < 100000; p = p->proto, guard++) {
+        if (p->proxy) return ProxyHas(p, key);
         if (HasOwn(p, key)) return true;
         if (p->cls == Cls::Function && p->x && (key == L"prototype" || key == L"name" || key == L"length")) return true;
     }
@@ -831,6 +880,7 @@ bool Runtime::HasProperty(Obj* o, const std::wstring& key) {
 }
 
 bool Runtime::Delete(Obj* o, const std::wstring& key) {
+    if (o->proxy) return ProxyDelete(o, key);
     if (o->frozen) return false;
     if (o->cls == Cls::Array) {
         uint32_t idx;
@@ -846,6 +896,17 @@ bool Runtime::Delete(Obj* o, const std::wstring& key) {
 
 std::vector<std::wstring> Runtime::OwnKeys(Obj* o, bool onlyEnum) {
     std::vector<std::wstring> keys;
+    if (o->proxy) {
+        for (auto& k : AllOwnKeys(o)) {
+            if (!k.empty() && k[0] == L'\x01') continue;   // semboller
+            if (onlyEnum) {
+                Value d = GetOwnPropDesc(o, k);
+                if (d.IsUndef() || !Truthy(Get(d, L"enumerable"))) continue;
+            }
+            keys.push_back(k);
+        }
+        return keys;
+    }
     if (o->cls == Cls::Array || o->cls == Cls::Arguments) {
         for (size_t i = 0; i < o->elems.size(); i++) if (!o->elems[i].IsHole()) keys.push_back(std::to_wstring(i));
     } else if (o->cls == Cls::TypedArray && o->x) {
@@ -862,7 +923,7 @@ std::vector<std::wstring> Runtime::OwnKeys(Obj* o, bool onlyEnum) {
     std::vector<std::wstring> strs;
     o->props.ForEach([&](const std::wstring& k, const Prop& p) {
         if (onlyEnum && !p.enumerable) return;
-        if (!k.empty() && k[0] == L'\x01') return; // semboller
+        if (!k.empty() && (k[0] == L'\x01' || k[0] == L'\x03')) return; // semboller, ozel uyeler
         uint32_t idx;
         if (ParseIndex(k, idx)) ints.emplace_back(idx, k);
         else strs.push_back(k);
@@ -1155,6 +1216,20 @@ double Runtime::NextTimerDue() const {
     return best;
 }
 
+void Runtime::RunHostTask(const wchar_t* where, const std::function<void()>& fn) {
+    bool nested = inTask;
+    if (!nested) BeginTask();
+    try {
+        fn();
+        if (!nested) RunMicrotasks();
+    } catch (JSThrow& e) {
+        Report(where, e);
+    } catch (JSAbort& a) {
+        if (host) host->Log(2, std::wstring(where) + L" durduruldu: " + a.reason);
+    }
+    if (!nested) { EndTask(); MaybeGC(); }
+}
+
 void Runtime::RunDueTimers(double now) {
     if (media && !inTask) MediaTick(*this);   // oynatici durumu -> medya olaylari
     // her cagrida en fazla 64 zamanlayici (sonsuz dongu koruma)
@@ -1205,6 +1280,7 @@ void Runtime::Collect() {
     for (Obj* p : protos) root(p);
     root(globalEnv);
     for (auto& c : ctors) root(c.second);
+    for (auto& pv : asyncPins) for (auto& v : pv.second) PushV(work, v);
     for (auto& w : wrappers) root(w.second);
     for (auto& u : objectUrls) root(u.second);
     for (auto& t : timers) { PushV(work, t.fn); for (auto& a : t.args) PushV(work, a); }
@@ -1223,6 +1299,7 @@ void Runtime::Collect() {
     for (auto& m : modules) {
         if (m.second) {
             root(m.second->namespaceObj);
+            if (m.second->evalPromise) root(m.second->evalPromise);
             root(m.second->env);
             for (auto& exp : m.second->exports) PushV(work, exp.second);
         }
@@ -1286,12 +1363,70 @@ bool Runtime::RunScript(const std::wstring& src, const std::wstring& name, Node*
 
 // Modul kaynagi: yalnizca ag katmani uzerinden (file: yollari net katmaninda dogrulanir;
 // hangi adreslere izin verildigine Host::CheckRequest karar verir).
-static bool ReadModuleSource(const std::wstring& url, std::wstring& outText, const std::wstring& docUrl) {
+bool JsDecodeDataUrl(const std::wstring& url, std::vector<uint8_t>& out, std::wstring& mime);   // js_dom.cpp
+static bool ReadModuleSource(Runtime& rt, const std::wstring& url, std::wstring& outText, const std::wstring& docUrl) {
+    // blob: ve data: modulleri (dinamik import(URL.createObjectURL(...)), satir ici worker'lar)
+    if (url.compare(0, 5, L"data:") == 0) {
+        std::vector<uint8_t> b; std::wstring mime;
+        if (!JsDecodeDataUrl(url, b, mime)) return false;
+        outText = FromUtf8(b.data(), b.size());
+        return true;
+    }
+    if (url.compare(0, 5, L"blob:") == 0) {
+        auto it = rt.objectUrls.find(url);
+        if (it == rt.objectUrls.end() || !it->second) return false;
+        Obj* t = it->second;
+        outText = t->x && t->x->bufferData ? FromUtf8(t->x->bufferData->data(), t->x->bufferData->size()) : std::wstring();
+        return true;
+    }
     FetchOptions ro = SubresourceOpts(docUrl, url);
     FetchResult res = Fetch(url, 48 * 1024 * 1024, nullptr, 0, &ro);
     if (!res.ok || res.status >= 400 || res.truncated) return false;
     outText = DecodeBody(res.body, res.contentType);
     return true;
+}
+
+static void PublishExports(Runtime& rt, ModuleRecord& m) {
+    m.RefreshExports();
+    for (const auto& exp : m.exports) rt.DefineData(m.namespaceObj, exp.first, exp.second, true);
+}
+static std::shared_ptr<ModuleRecord> ModOfFn(Runtime& rt, Obj* self) {
+    Value u = self ? rt.Get(Value::O(self), L"\x02url") : Value();
+    if (!u.IsStr()) return nullptr;
+    auto it = rt.modules.find(*u.s);
+    return it == rt.modules.end() ? nullptr : it->second;
+}
+static Value ModEvalDone(Runtime& rt, Obj* self, const Value&, std::vector<Value>&) {
+    if (auto m = ModOfFn(rt, self)) { m->evaluated = true; m->evaluating = false; PublishExports(rt, *m); }
+    return Value();
+}
+static Value ModEvalFail(Runtime& rt, Obj* self, const Value&, std::vector<Value>& args) {
+    auto m = ModOfFn(rt, self);
+    if (m) m->evaluating = false;
+    rt.Report(m ? m->url : L"module", JSThrow{args.empty() ? Value() : args[0]});
+    return Value();
+}
+
+void Runtime::EvaluateModuleBody(Script* s, const std::shared_ptr<ModuleRecord>& mod) {
+    mod->evaluating = true;
+    if (!s->root->sus) {
+        EvalAst(s->root, mod->env);
+        mod->evaluated = true;
+        mod->evaluating = false;
+        PublishExports(*this, *mod);
+        return;
+    }
+    // ust duzey await: govde coroutine olarak ilk askiya almaya kadar calisir
+    Obj* p = EvalModuleAsync(s, mod->env);
+    mod->evalPromise = p;
+    PublishExports(*this, *mod);   // simdiye kadar bilinen baglar (bekleyen ice aktaricilar icin)
+    if (!p) { mod->evaluated = true; mod->evaluating = false; return; }
+    Obj* onF = NewFunction(ModEvalDone, L"", 1);
+    Obj* onR = NewFunction(ModEvalFail, L"", 1);
+    DefineData(onF, L"\x02url", Value::S(mod->url), false);
+    DefineData(onR, L"\x02url", Value::S(mod->url), false);
+    Obj* derived = NewPromise();
+    PromiseThen(p, Value::O(onF), Value::O(onR), derived);
 }
 
 void ModuleRecord::RefreshExports() {
@@ -1325,14 +1460,14 @@ std::shared_ptr<ModuleRecord> Runtime::LoadModuleInternal(const std::wstring& ur
     if (host && !host->CheckRequest(resolved)) {
         Throw(L"TypeError", L"Module blocked by merOS Shield security policy: " + resolved);
     }
-    if (!ReadModuleSource(resolved, srcText, host ? host->PageUrl() : std::wstring())) {
+    if (!ReadModuleSource(*this, resolved, srcText, host ? host->PageUrl() : std::wstring())) {
         Throw(L"TypeError", L"Failed to fetch module: " + resolved);
     }
 
     std::unique_ptr<Script> sc(new Script());
     sc->name = resolved;
     try {
-        ParseProgram(srcText, *sc);
+        ParseModule(srcText, *sc);
     } catch (SyntaxErr& e) {
         Throw(L"SyntaxError", e.msg + L" (" + resolved + L":" + std::to_wstring(e.line) + L")");
     }
@@ -1342,15 +1477,8 @@ std::shared_ptr<ModuleRecord> Runtime::LoadModuleInternal(const std::wstring& ur
 
     auto savedMod = currentModule;
     currentModule = mod;
-    mod->evaluating = true;
     try {
-        EvalAst(s->root, mod->env);
-        mod->evaluated = true;
-        mod->evaluating = false;
-        mod->RefreshExports();
-        for (const auto& exp : mod->exports) {
-            DefineData(mod->namespaceObj, exp.first, exp.second, true);
-        }
+        EvaluateModuleBody(s, mod);
     } catch (...) {
         mod->evaluating = false;
         currentModule = savedMod;
@@ -1401,7 +1529,7 @@ bool Runtime::RunModule(const std::wstring& src, const std::wstring& url, Node* 
     std::unique_ptr<Script> sc(new Script());
     sc->name = modUrl;
     try {
-        ParseProgram(src, *sc);
+        ParseModule(src, *sc);
     } catch (SyntaxErr& e) {
         std::wstring m = L"[" + modUrl + L":" + std::to_wstring(e.line) + L"] SyntaxError: " + e.msg;
         if (consoleLines.size() < 5000) consoleLines.push_back(L"✖ " + m);
@@ -1419,14 +1547,7 @@ bool Runtime::RunModule(const std::wstring& src, const std::wstring& url, Node* 
     if (!nested) BeginTask();
     bool ok = true;
     try {
-        mod->evaluating = true;
-        EvalAst(s->root, mod->env);
-        mod->evaluated = true;
-        mod->evaluating = false;
-        mod->RefreshExports();
-        for (const auto& exp : mod->exports) {
-            DefineData(mod->namespaceObj, exp.first, exp.second, true);
-        }
+        EvaluateModuleBody(s, mod);
         if (!nested) RunMicrotasks();
     } catch (JSThrow& t) {
         Report(modUrl, t);

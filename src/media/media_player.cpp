@@ -2,12 +2,19 @@
 // Cozuculer: Windows'un yerlesik H.264 ve AAC MFT'leri (Media Foundation). Ses: waveOut.
 // Saat: ses varsa ses aygitinin calinan ornek sayisi (ana saat), yoksa sistem saati.
 #include "media_player.h"
+#ifdef MEROS_ANDROID
+#include <dlfcn.h>
+#include <time.h>
+#include <atomic>
+#include <map>
+#else
 #include <windows.h>
 #include <mfapi.h>
 #include <mferror.h>
 #include <mfidl.h>
 #include <mftransform.h>
 #include <mmsystem.h>
+#endif
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -20,15 +27,26 @@ namespace media {
 
 namespace {
 
-const GUID kClsidH264Dec = {0x62CE7E72, 0x4C71, 0x4d20, {0xB1, 0x5D, 0x45, 0x28, 0x31, 0xA8, 0x7D, 0x9D}};
-const GUID kClsidAacDec = {0x32d186a7, 0x218f, 0x4c75, {0x88, 0x76, 0xdd, 0x77, 0x27, 0x3a, 0x89, 0x99}};
-
-template <class T> void Rel(T*& p) { if (p) { p->Release(); p = nullptr; } }
-
 double NowSec() {
     using namespace std::chrono;
     return duration<double>(steady_clock::now().time_since_epoch()).count();
 }
+
+struct VFrame {
+    double pts = 0, dur = 0;
+    int w = 0, h = 0;
+    bool bt709 = false;
+    std::vector<uint8_t> nv12;   // w*h Y + w*(h/2) UV (sikistirilmis, adim = w)
+};
+
+#ifdef MEROS_ANDROID
+// Android: MediaCodec (H.264/AAC donanim cozuculeri) + AAudio
+#include "media_android.inc"
+#else
+const GUID kClsidH264Dec = {0x62CE7E72, 0x4C71, 0x4d20, {0xB1, 0x5D, 0x45, 0x28, 0x31, 0xA8, 0x7D, 0x9D}};
+const GUID kClsidAacDec = {0x32d186a7, 0x218f, 0x4c75, {0x88, 0x76, 0xdd, 0x77, 0x27, 0x3a, 0x89, 0x99}};
+
+template <class T> void Rel(T*& p) { if (p) { p->Release(); p = nullptr; } }
 
 IMFSample* MakeSample(const uint8_t* p, size_t n, double pts, double dur, bool key) {
     IMFSample* s = nullptr;
@@ -50,13 +68,6 @@ IMFSample* MakeSample(const uint8_t* p, size_t n, double pts, double dur, bool k
 }
 
 // ---------------- H.264 ----------------
-
-struct VFrame {
-    double pts = 0, dur = 0;
-    int w = 0, h = 0;
-    bool bt709 = false;
-    std::vector<uint8_t> nv12;   // w*h Y + w*(h/2) UV (sikistirilmis, adim = w)
-};
 
 class H264Dec {
 public:
@@ -298,6 +309,7 @@ public:
         return SUCCEEDED(hr);
     }
     int outRate = 0, outCh = 0;
+    double FirstPts(double fallback) const { return fallback; }   // son Decode'un ilk PCM ciktisinin zamani
 
 private:
     void Pull(std::vector<int16_t>& pcm) {
@@ -433,6 +445,7 @@ private:
     std::deque<Buf*> queued_;
 };
 
+#endif // MEROS_ANDROID
 } // namespace
 
 void Nv12ToBgra(const uint8_t* yp, int yPitch, const uint8_t* uvp, int uvPitch, int w, int h, bool bt709, uint8_t* out) {
@@ -452,6 +465,9 @@ void Nv12ToBgra(const uint8_t* yp, int yPitch, const uint8_t* uvp, int uvPitch, 
             for (int k = 0; k < 2 && x + k < w; k++) {
                 int yy = (yr[x + k] - 16) * cy;
                 int r = (yy + rr) >> 16, g = (yy + gg) >> 16, b = (yy + bb) >> 16;
+#ifdef MEROS_ANDROID
+                std::swap(r, b);   // Android Bitmap (ARGB_8888) bellekte RGBA
+#endif
                 o[0] = uint8_t(b < 0 ? 0 : b > 255 ? 255 : b);
                 o[1] = uint8_t(g < 0 ? 0 : g > 255 ? 255 : g);
                 o[2] = uint8_t(r < 0 ? 0 : r > 255 ? 255 : r);
@@ -525,9 +541,13 @@ void MediaPlayer::Wake() { d_->cv.notify_all(); }
 PlayerStatus MediaPlayer::Status() { std::lock_guard<std::mutex> g(d_->mu); return d_->st; }
 
 void MediaPlayer::Impl::Run() {
+#ifdef MEROS_ANDROID
+    bool mfOk = NdkLoad();
+#else
     HRESULT coHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     bool mfOk = SUCCEEDED(MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET));
     timeBeginPeriod(1);
+#endif
 
     H264Dec vdec;
     AacDec adec;
@@ -683,7 +703,7 @@ void MediaPlayer::Impl::Run() {
                     pcm.clear();
                     adec.Decode(s, pcm);
                     if (!pcm.empty()) {
-                        if (!audioBaseSet) { audioBase = s.pts; audioBaseSet = true; }
+                        if (!audioBaseSet) { audioBase = adec.FirstPts(s.pts); audioBaseSet = true; }
                         wo.Write(pcm.data(), pcm.size());
                     }
                 }
@@ -817,9 +837,11 @@ void MediaPlayer::Impl::Run() {
     vdec.Close();
     adec.Close();
     wo.Close();
+#ifndef MEROS_ANDROID
     timeEndPeriod(1);
     if (mfOk) MFShutdown();
     if (SUCCEEDED(coHr)) CoUninitialize();
+#endif
 }
 
 } // namespace media

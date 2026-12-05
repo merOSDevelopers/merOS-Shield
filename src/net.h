@@ -2,6 +2,8 @@
 #pragma once
 #include <windows.h>
 #include <atomic>
+#include <functional>
+#include <memory>
 #include <string>
 
 namespace mer {
@@ -26,6 +28,7 @@ struct FetchOptions {
     std::wstring referer;             // bos = gonderme
     std::wstring extraHeaders;        // CRLF ile ayrilmis ek basliklar
     std::wstring userAgent;           // bos = varsayilan merOS kimligi
+    std::function<void(uint64_t got, uint64_t total)> progress;   // indirme ilerlemesi (total 0: bilinmiyor)
 };
 
 // Referer politikasi (Chrome varsayilani "strict-origin-when-cross-origin"):
@@ -42,6 +45,20 @@ FetchResult Fetch(const std::wstring& url, size_t maxBytes, const std::atomic<in
                   const FetchOptions* opt = nullptr);
 
 std::wstring DecodeBody(const std::string& body, const std::wstring& contentType);
+
+// WebSocket (RFC 6455). WsOpen ve WsReceive engelleyicidir: is parcaciginda cagrilir.
+struct WsConn;   // opak baglanti
+struct WsOpenResult {
+    std::shared_ptr<WsConn> conn;   // bos: basarisiz
+    std::wstring protocol;          // sunucunun sectigi alt protokol
+    DWORD status = 0, error = 0;
+};
+WsOpenResult WsOpen(const std::wstring& url, const std::wstring& protocols, const std::wstring& origin, const std::wstring& extraHeaders);
+// Bir tam ileti alir (parcalar birlestirilir). 0: ileti, 1: karsi taraf kapatti (code/reason), -1: hata/iptal
+int WsReceive(WsConn& c, std::string& data, bool& binary, int& code, std::string& reason);
+bool WsSend(WsConn& c, const std::string& data, bool binary);
+void WsClose(WsConn& c, int code, const std::string& reason);   // kapatma el sikismasini baslatir
+void WsAbort(WsConn& c);                                         // hemen kes (sayfa kapandi)
 std::wstring NetErrorText(DWORD err);
 
 } // namespace mer

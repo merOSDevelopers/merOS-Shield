@@ -35,6 +35,8 @@ struct Node {
     uint8_t ceState = 0;           // 0 normal/tanimsiz, 1 ozel oge (yukseltildi), 2 yukseltme basarisiz
     bool ceConnected = false;      // connectedCallback cagrildi (disconnected beklenir)
     int16_t ceDef = -1;            // Runtime::ceDefs indeksi
+    // CSSOM: <style>.sheet.insertRule/deleteRule ile degistirilmis kurallar (varsa metin yerine bunlar cizilir)
+    std::shared_ptr<std::vector<std::wstring>> cssom;   // ust duzey kural metinleri
 
     const std::wstring* Attr(const wchar_t* n) const {
         for (auto& a : attrs) if (a.first == n) return &a.second;
@@ -82,6 +84,8 @@ bool Contains(const Node* ancestor, const Node* n);         // shadow sinirini (
 bool ContainsLight(const Node* ancestor, const Node* n);    // yalnizca ayni agac (Node.contains)
 void SyncAttrCache(Node* n);                                 // class/id onbellegini yenile
 std::wstring TextContent(const Node* n);
+// <style> ogesinin gecerli CSS'i: CSSOM ile degistirildiyse o kurallar, yoksa metin icerigi
+std::wstring StyleText(const Node* n);
 std::wstring SerializeHTML(const Node* n, bool outer);
 
 // --- Shadow DOM ---

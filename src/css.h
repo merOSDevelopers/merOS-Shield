@@ -1,6 +1,7 @@
 // merOS Shield - MerEngine : CSS ayrıştırıcı ve seçici eşleştirme
 #pragma once
 #include <functional>
+#include <map>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -16,9 +17,8 @@ struct AttrSel {
 };
 
 // :nth-child(an+b) ailesi. kind: 0 child, 1 last-child, 2 of-type, 3 last-of-type
-struct NthSel { int a = 0, b = 1; uint8_t kind = 0; };
-
 struct Selector;
+struct NthSel { int a = 0, b = 1; uint8_t kind = 0; std::shared_ptr<std::vector<Selector>> of; };   // of: ":nth-child(2n of .x)"
 
 struct Compound {
     std::wstring tag;                 // bos = herhangi
@@ -59,6 +59,7 @@ struct Rule {
     Selector sel;
     const std::vector<Decl>* decls = nullptr;
     int order = 0;
+    int layer = 0;        // @layer sirasi (1..); 0 = katmansiz (en guclu); -1 = @property baslangic degeri (en zayif)
 };
 
 class StyleSheet {
@@ -85,8 +86,15 @@ public:
     void AddRule(const std::wstring& selectorText, std::vector<Decl> decls);
 private:
     void ParseList(const std::wstring& s, int depth, const std::wstring& base);
+    void ParseBody(const std::wstring& s, size_t from, size_t to, const std::vector<std::wstring>& sels, int depth, const std::wstring& base);
+    void ParseProperty(const std::wstring& preludeRaw, const std::wstring& body);
+    bool GroupApplies(const std::wstring& prelude, const std::wstring& preludeRaw, int& layerOut);
+    int LayerId(const std::wstring& name);
     std::vector<std::unique_ptr<std::vector<Decl>>> store_;
     int order_ = 0;
+    int curLayer_ = 0;
+    std::wstring curLayerName_;
+    std::map<std::wstring, int> layerIds_;
 };
 
 std::vector<Decl> ParseDeclarations(const std::wstring& s);

@@ -2,10 +2,12 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <ctime>
 #include <list>
 #include <regex>
 #include "js_ast.h"
+#include "js_regex.h"
 #include "../util.h"
 
 namespace mer {
@@ -28,6 +30,7 @@ double ToInteger(Runtime& rt, const Value& v) {
 // ================= RegExp =================
 
 struct Compiled {
+    std::shared_ptr<rx::Program> mx;   // merRx (varsayilan); bossa eski std::wregex yolu
     std::wregex re;
     std::vector<std::wstring> names; // grup indeksi -> ad (bos olabilir)
     size_t groups = 0;
@@ -193,6 +196,36 @@ std::shared_ptr<Compiled> CompileRegex(Runtime& rt, const std::wstring& src, con
     bool dotAll = flags.find(L's') != std::wstring::npos;
     bool unicode = flags.find(L'u') != std::wstring::npos || flags.find(L'v') != std::wstring::npos;
     auto c = std::make_shared<Compiled>();
+    for (size_t a = 0; a < flags.size(); a++)
+        if (flags.find(flags[a], a + 1) != std::wstring::npos) rt.Throw(L"SyntaxError", L"Invalid regular expression flags");
+    // merRx: kendi motorumuz. Derleyemedigi nadir yapilarda (v kume islemleri vb.) eski yola duser.
+    static const bool forceOld = [] {
+#ifdef _MSC_VER
+        char* v = nullptr;
+        size_t len = 0;
+        bool set = _dupenv_s(&v, &len, "MER_OLD_REGEX") == 0 && v != nullptr;
+        free(v);
+        return set;
+#else
+        return getenv("MER_OLD_REGEX") != nullptr;
+#endif
+    }();
+    if (!forceOld) {
+        try {
+            c->mx = rx::Compile(src, flags);
+            c->names = c->mx->names;
+            c->groups = size_t(c->mx->ncap - 1);
+            cache.emplace_front(key, c);
+            if (cache.size() > 256) cache.pop_back();
+            return c;
+        } catch (rx::SyntaxErr& e) {
+            rt.Throw(L"SyntaxError", L"Invalid regular expression: /" + src + L"/" + flags + L": " + e.msg);
+        } catch (rx::Unsupported&) {
+            c->mx.reset();
+        } catch (rx::TooComplex&) {
+            c->mx.reset();
+        }
+    }
     std::vector<std::wstring> names{L""};
     std::wstring out;
     bool inClass = false;
@@ -349,6 +382,32 @@ Obj* ThisRe(Runtime& rt, const Value& v) {
 
 Compiled& Comp(Obj* re) { return *static_cast<Compiled*>(re->x->re.get()); }
 
+// merRx hizli cekirdek: sonuc dizisi kurmadan ara (test/match/replace/split dongulerinde)
+bool RxFind(Runtime& rt, const Compiled& c, const std::wstring& s, size_t from, std::vector<int32_t>& caps) {
+    if (from > s.size()) return false;
+    rx::Matcher mt(*c.mx, s.data(), s.size(), 200000000ull);
+    bool found = false;
+    try {
+        found = mt.Search(from);
+    } catch (rx::TooComplex&) {
+        rt.Throw(L"RangeError", L"merJS: regex çok karmaşık (felaket geri izleme)");
+    }
+    rt.steps += mt.steps / 8 + 1;
+    if (found) caps.swap(mt.caps);
+    return found;
+}
+Value CapValue(const std::wstring& s, const std::vector<int32_t>& cp, size_t g) {
+    return cp[2 * g] >= 0 && cp[2 * g + 1] >= cp[2 * g] ? Value::S(s.substr(size_t(cp[2 * g]), size_t(cp[2 * g + 1] - cp[2 * g]))) : Value();
+}
+// Bos eslesmeden sonra ilerleme (u kipinde vekil cifti bolme)
+size_t AdvanceIndex(const std::wstring& s, size_t i, bool unicode) {
+    if (unicode && sizeof(wchar_t) == 2 && i + 1 < s.size() && s[i] >= 0xD800 && s[i] <= 0xDBFF && s[i + 1] >= 0xDC00 && s[i + 1] <= 0xDFFF) return i + 2;
+    return i + 1;
+}
+bool ReUnicode(Obj* re) { return re->x->flags.find(L'u') != std::wstring::npos || re->x->flags.find(L'v') != std::wstring::npos; }
+// Yalnizca kendi (degistirilmemis) exec'i olan RegExp'lerde hizli yol (alt siniflar / yamalar spesifikasyon yolunu izler)
+bool PlainRe(Runtime& rt, Obj* re);
+
 // Tek eslesme: basariyla esleserse dizi, yoksa null
 // inputCache: ayni girdiyle tekrarlanan cagrilarda 'input' ozelligi icin paylasilan kopya (O(n^2) kopyalamayi onler)
 Value RegExec(Runtime& rt, Obj* re, const std::wstring& s, Str* inputCache = nullptr) {
@@ -359,12 +418,57 @@ Value RegExec(Runtime& rt, Obj* re, const std::wstring& s, Str* inputCache = nul
     if (last < 0) last = 0;
     if (last > double(s.size())) { if (global || sticky) rt.Put(Value::O(re), L"lastIndex", Value::N(0)); return Value::Null_(); }
     Compiled& c = Comp(re);
+    if (c.mx) {
+        rx::Matcher mt(*c.mx, s.data(), s.size(), 200000000ull);
+        bool found = false;
+        try {
+            found = mt.Search(size_t(last));
+        } catch (rx::TooComplex&) {
+            rt.Throw(L"RangeError", L"merJS: regex çok karmaşık (felaket geri izleme)");
+        }
+        rt.steps += mt.steps / 8 + 1;
+        if (!found) {
+            if (global || sticky) rt.Put(Value::O(re), L"lastIndex", Value::N(0));
+            return Value::Null_();
+        }
+        const auto& cp = mt.caps;
+        size_t ng = cp.size() / 2;
+        Obj* arr = rt.NewArray(0);
+        arr->elems.reserve(ng);
+        for (size_t g = 0; g < ng; g++)
+            arr->elems.push_back(cp[2 * g] >= 0 && cp[2 * g + 1] >= cp[2 * g] ? Value::S(s.substr(size_t(cp[2 * g]), size_t(cp[2 * g + 1] - cp[2 * g]))) : Value());
+        rt.DefineData(arr, L"index", Value::N(double(cp[0])));
+        if (inputCache) { if (!*inputCache) *inputCache = std::make_shared<std::wstring>(s); rt.DefineData(arr, L"input", Value::S(*inputCache)); }
+        else rt.DefineData(arr, L"input", Value::S(s));
+        bool anyName = false;
+        for (auto& n : c.names) if (!n.empty()) anyName = true;
+        Obj* gr = nullptr;
+        if (anyName) {
+            gr = rt.NewObject();
+            for (size_t g = 1; g < c.names.size() && g < ng; g++)
+                if (!c.names[g].empty()) rt.DefineData(gr, c.names[g], arr->elems[g]);
+            rt.DefineData(arr, L"groups", Value::O(gr));
+        } else rt.DefineData(arr, L"groups", Value());
+        if (fl.find(L'd') != std::wstring::npos) {   // hasIndices
+            Obj* ind = rt.NewArray(0);
+            for (size_t g = 0; g < ng; g++)
+                ind->elems.push_back(cp[2 * g] >= 0 ? Value::O(rt.NewArrayFrom({Value::N(cp[2 * g]), Value::N(cp[2 * g + 1])})) : Value());
+            if (gr) {
+                Obj* ig = rt.NewObject();
+                for (size_t g = 1; g < c.names.size() && g < ng; g++) if (!c.names[g].empty()) rt.DefineData(ig, c.names[g], ind->elems[g]);
+                rt.DefineData(ind, L"groups", Value::O(ig));
+            } else rt.DefineData(ind, L"groups", Value());
+            rt.DefineData(arr, L"indices", Value::O(ind));
+        }
+        if (global || sticky) rt.Put(Value::O(re), L"lastIndex", Value::N(double(cp[1])));
+        return Value::O(arr);
+    }
     std::wsmatch m;
     auto start = s.begin() + long(last);
     auto mf = std::regex_constants::match_default;
     if (last > 0) mf |= std::regex_constants::match_prev_avail;
     if (sticky) mf |= std::regex_constants::match_continuous;
-    bool found;
+    bool found = false;
     try {
         found = std::regex_search(start, s.end(), m, c.re, mf);
     } catch (std::regex_error&) {
@@ -407,10 +511,36 @@ NATIVE(RegExp_ctor) {
     return Value::O(rt.NewRegExp(src, flags));
 }
 NATIVE(RegExpP_exec) { UNUSED; Obj* re = ThisRe(rt, thisV); Str sp = rt.ToStrS(A(0)); return RegExec(rt, re, *sp, &sp); }
-NATIVE(RegExpP_test) { UNUSED; Obj* re = ThisRe(rt, thisV); Str sp = rt.ToStrS(A(0)); return Value::B(!RegExec(rt, re, *sp, &sp).IsNullish()); }
+bool PlainRe(Runtime& rt, Obj* re) {
+    Value ex = rt.Get(Value::O(re), L"exec");
+    return ex.IsObj() && ex.o->x && ex.o->x->native == RegExpP_exec;
+}
+NATIVE(RegExpP_test) {
+    UNUSED;
+    Obj* re = ThisRe(rt, thisV);
+    Str sp = rt.ToStrS(A(0));
+    Compiled& c = Comp(re);
+    if (c.mx) {
+        const std::wstring& fl = re->x->flags;
+        bool gy = fl.find(L'g') != std::wstring::npos || fl.find(L'y') != std::wstring::npos;
+        double last = gy ? ToInteger(rt, rt.Get(Value::O(re), L"lastIndex")) : 0;
+        if (last < 0) last = 0;
+        std::vector<int32_t> cp;
+        bool ok = last <= double(sp->size()) && RxFind(rt, c, *sp, size_t(last), cp);
+        if (gy) rt.Put(Value::O(re), L"lastIndex", Value::N(ok ? double(cp[1]) : 0));
+        return Value::B(ok);
+    }
+    return Value::B(!RegExec(rt, re, *sp, &sp).IsNullish());
+}
 NATIVE(RegExpP_toString) { UNUSED; Obj* r = ThisRe(rt, thisV); return Value::S(L"/" + r->x->str + L"/" + r->x->flags); }
 NATIVE(RegExpP_source) { UNUSED; if (!thisV.IsObj() || thisV.o->cls != Cls::RegExp) return Value::S(L"(?:)"); return Value::S(thisV.o->x->str); }
-NATIVE(RegExpP_flags) { UNUSED; if (!thisV.IsObj() || thisV.o->cls != Cls::RegExp) return Value::S(L""); return Value::S(thisV.o->x->flags); }
+NATIVE(RegExpP_flags) {
+    UNUSED;
+    if (!thisV.IsObj() || thisV.o->cls != Cls::RegExp) return Value::S(L"");
+    std::wstring out;   // spesifikasyon sirasi: dgimsuvy
+    for (wchar_t f : std::wstring(L"dgimsuvy")) if (thisV.o->x->flags.find(f) != std::wstring::npos) out += f;
+    return Value::S(out);
+}
 Value FlagGet(Runtime& rt, const Value& thisV, wchar_t f) { (void)rt; return Value::B(thisV.IsObj() && thisV.o->cls == Cls::RegExp && thisV.o->x->flags.find(f) != std::wstring::npos); }
 NATIVE(RegExpP_global) { UNUSED; return FlagGet(rt, thisV, L'g'); }
 NATIVE(RegExpP_ignoreCase) { UNUSED; return FlagGet(rt, thisV, L'i'); }
@@ -418,6 +548,8 @@ NATIVE(RegExpP_multiline) { UNUSED; return FlagGet(rt, thisV, L'm'); }
 NATIVE(RegExpP_sticky) { UNUSED; return FlagGet(rt, thisV, L'y'); }
 NATIVE(RegExpP_unicode) { UNUSED; return FlagGet(rt, thisV, L'u'); }
 NATIVE(RegExpP_dotAll) { UNUSED; return FlagGet(rt, thisV, L's'); }
+NATIVE(RegExpP_hasIndices) { UNUSED; return FlagGet(rt, thisV, L'd'); }
+NATIVE(RegExpP_unicodeSets) { UNUSED; return FlagGet(rt, thisV, L'v'); }
 
 std::wstring StrThis(Runtime& rt, const Value& thisV) {
     if (thisV.IsNullish()) rt.Throw(L"TypeError", L"String.prototype method called on null or undefined");
@@ -441,6 +573,21 @@ NATIVE(StringP_match) {
     Obj* re = IsRe(A(0)) ? A(0).o : rt.NewRegExp(A(0).IsUndef() ? L"(?:)" : rt.ToStr(A(0)), L"");
     if (!HasG(re)) return RegExec(rt, re, s);
     rt.Put(Value::O(re), L"lastIndex", Value::N(0));
+    if (Comp(re).mx && PlainRe(rt, re)) {
+        Compiled& c = Comp(re);
+        bool uni = ReUnicode(re);
+        Obj* arr = rt.NewArray(0);
+        std::vector<int32_t> cp;
+        size_t pos = 0;
+        while (pos <= s.size() && arr->elems.size() < 10000000 && RxFind(rt, c, s, pos, cp)) {
+            size_t b0 = size_t(cp[0]), e0 = size_t(cp[1]);
+            arr->elems.push_back(Value::S(s.substr(b0, e0 - b0)));
+            pos = e0 == b0 ? AdvanceIndex(s, e0, uni) : e0;
+        }
+        rt.Put(Value::O(re), L"lastIndex", Value::N(0));
+        if (arr->elems.empty()) return Value::Null_();
+        return Value::O(arr);
+    }
     std::vector<Value> all;
     while (all.size() < 10000000) {
         Value m = RegExec(rt, re, s, &rxIn_);
@@ -522,6 +669,53 @@ Value DoReplace(Runtime& rt, const Value& thisV, std::vector<Value>& args, bool 
         bool global = HasG(re);
         if (all && !global) rt.Throw(L"TypeError", L"replaceAll must be called with a global RegExp");
         if (global) rt.Put(Value::O(re), L"lastIndex", Value::N(0));
+        bool sticky = re->x->flags.find(L'y') != std::wstring::npos;
+        if (Comp(re).mx && PlainRe(rt, re) && (global || !sticky)) {
+            Compiled& c = Comp(re);
+            bool uni = ReUnicode(re);
+            bool anyName = false;
+            for (auto& n : c.names) if (!n.empty()) anyName = true;
+            bool needCaps = fn || repStr.find(L'$') != std::wstring::npos;
+            size_t last = 0, pos = 0;
+            Str whole;
+            std::vector<int32_t> cp;
+            if (!global) {
+                // global olmayan: lastIndex 0 sayilir
+            }
+            while (pos <= s.size() && RxFind(rt, c, s, pos, cp)) {
+                size_t b0 = size_t(cp[0]), e0 = size_t(cp[1]);
+                out.append(s, last, b0 - last);
+                if (!needCaps) out += repStr;
+                else {
+                    std::wstring matched = s.substr(b0, e0 - b0);
+                    std::vector<Value> caps;
+                    size_t ng = cp.size() / 2;
+                    for (size_t g = 1; g < ng; g++) caps.push_back(CapValue(s, cp, g));
+                    Value groups;
+                    if (anyName) {
+                        Obj* gr = rt.NewObject();
+                        for (size_t g = 1; g < c.names.size() && g < ng; g++) if (!c.names[g].empty()) rt.DefineData(gr, c.names[g], caps[g - 1]);
+                        groups = Value::O(gr);
+                    }
+                    if (fn) {
+                        if (!whole) whole = std::make_shared<std::wstring>(s);
+                        std::vector<Value> a{Value::S(std::move(matched))};
+                        a.insert(a.end(), caps.begin(), caps.end());
+                        a.push_back(Value::N(double(b0)));
+                        a.push_back(Value::S(whole));
+                        if (!groups.IsUndef()) a.push_back(groups);
+                        out += rt.ToStr(rt.Call(rep, Value(), a));
+                    } else out += ExpandReplacement(rt, repStr, s, b0, matched, caps, groups);
+                }
+                last = e0;
+                if (out.size() > 256u * 1024 * 1024) throw JSAbort{L"dize çok büyük"};
+                if (!global) break;
+                pos = e0 == b0 ? AdvanceIndex(s, e0, uni) : e0;
+            }
+            if (global) rt.Put(Value::O(re), L"lastIndex", Value::N(0));
+            out.append(s, std::min(last, s.size()), std::wstring::npos);
+            return Value::S(std::move(out));
+        }
         size_t last = 0;
         int guard = 0;
         while (guard++ < 10000000) {
@@ -580,6 +774,31 @@ NATIVE(StringP_split) {
     std::vector<Value> out;
     if (lim == 0) return Value::O(rt.NewArray(0));
     if (A(0).IsUndef()) { out.push_back(Value::S(s)); return Value::O(rt.NewArrayFrom(out)); }
+    if (IsRe(A(0)) && Comp(A(0).o).mx && PlainRe(rt, A(0).o)) {
+        // spesifikasyon (RegExp.prototype[@@split]) ile ayni sonuc; ara RegExp nesnesi ve sonuc dizileri kurulmaz
+        Compiled& c = Comp(A(0).o);
+        bool uni = ReUnicode(A(0).o);
+        std::vector<int32_t> cp;
+        size_t size = s.size();
+        if (size == 0) {
+            if (!(RxFind(rt, c, s, 0, cp) && cp[0] == 0)) out.push_back(Value::S(s));
+            return Value::O(rt.NewArrayFrom(out));
+        }
+        size_t p = 0, q = 0;
+        while (q < size && out.size() < lim) {
+            if (!RxFind(rt, c, s, q, cp)) break;
+            size_t b0 = size_t(cp[0]), e0 = size_t(cp[1]);
+            if (b0 >= size) break;
+            if (e0 == p) { q = AdvanceIndex(s, b0, uni); continue; }
+            out.push_back(Value::S(s.substr(p, b0 - p)));
+            if (out.size() >= lim) return Value::O(rt.NewArrayFrom(out));
+            for (size_t g = 1; g < cp.size() / 2; g++) { out.push_back(CapValue(s, cp, g)); if (out.size() >= lim) return Value::O(rt.NewArrayFrom(out)); }
+            p = e0;
+            q = e0 == b0 ? AdvanceIndex(s, e0, uni) : e0;
+        }
+        if (out.size() < lim) out.push_back(Value::S(s.substr(std::min(p, size))));
+        return Value::O(rt.NewArrayFrom(out));
+    }
     if (IsRe(A(0))) {
         Obj* re = rt.NewRegExp(A(0).o->x->str, A(0).o->x->flags + (HasG(A(0).o) ? L"" : L"g"));
         if (s.empty()) {
@@ -2273,6 +2492,8 @@ void InstallBuiltins2(Runtime& rt) {
     rt.DefineAccessor(RP, L"sticky", RegExpP_sticky, nullptr);
     rt.DefineAccessor(RP, L"unicode", RegExpP_unicode, nullptr);
     rt.DefineAccessor(RP, L"dotAll", RegExpP_dotAll, nullptr);
+    rt.DefineAccessor(RP, L"hasIndices", RegExpP_hasIndices, nullptr);
+    rt.DefineAccessor(RP, L"unicodeSets", RegExpP_unicodeSets, nullptr);
 
     Obj* SP = rt.stringProto;
     M(SP, L"match", StringP_match, 1); M(SP, L"matchAll", StringP_matchAll, 1); M(SP, L"search", StringP_search, 1);

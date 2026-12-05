@@ -313,6 +313,18 @@ bool SupportsCond(const std::wstring& sIn, int depth) {
             else if (c != std::wstring::npos) {
                 std::wstring prop = Trim(t.substr(0, c)), val = Trim(t.substr(c + 1));
                 v = PropertyKnown(prop);
+                // anahtar sozcuk degerli ozellikler: gecersiz deger -> desteklenmiyor (@supports not (display: foo))
+                if (v && (prop == L"display" || prop == L"position")) {
+                    static const wchar_t* disp[] = {L"block", L"inline", L"inline-block", L"flex", L"inline-flex", L"grid", L"inline-grid", L"none",
+                        L"contents", L"table", L"table-row", L"table-cell", L"list-item", L"flow-root", L"inline-table", L"table-caption",
+                        L"table-column", L"table-row-group", L"table-header-group", L"table-footer-group", L"table-column-group", L"block flex", L"inline flex", L"block grid", L"inline grid"};
+                    static const wchar_t* pos[] = {L"static", L"relative", L"absolute", L"fixed", L"sticky", L"-webkit-sticky"};
+                    bool found = false;
+                    if (prop == L"display") { for (auto k : disp) if (val == k) found = true; }
+                    else for (auto k : pos) if (val == k) found = true;
+                    if (val == L"inherit" || val == L"initial" || val == L"unset" || val == L"revert") found = true;
+                    v = found;
+                }
                 // Desteklemedigimiz degerler
                 if (v && (val.find(L"subgrid") != std::wstring::npos || val.find(L"masonry") != std::wstring::npos ||
                           val.find(L"anchor") != std::wstring::npos || val.find(L"color-mix") != std::wstring::npos ||
@@ -502,7 +514,14 @@ bool ParseCompoundPart(const std::wstring& s, size_t& i, Compound& cur, uint8_t&
             if (ps == L"nth-child" || ps == L"nth-last-child" || ps == L"nth-of-type" || ps == L"nth-last-of-type") {
                 NthSel n;
                 std::wstring a = arg;
-                if (ToLower(a).find(L" of ") != std::wstring::npos) return false;
+                size_t ofp = ToLower(a).find(L" of ");
+                if (ofp != std::wstring::npos) {
+                    if (ps != L"nth-child" && ps != L"nth-last-child") return false;
+                    auto list = ParseForgiving(a.substr(ofp + 4), false);
+                    if (list.empty()) { cur.never = true; return true; }
+                    n.of = std::make_shared<std::vector<Selector>>(std::move(list));
+                    a = a.substr(0, ofp);
+                }
                 if (!ParseNth(a, n)) return false;
                 n.kind = ps == L"nth-child" ? 0 : ps == L"nth-last-child" ? 1 : ps == L"nth-of-type" ? 2 : 3;
                 cur.nths.push_back(n);
@@ -754,7 +773,23 @@ bool MatchCompound(const Compound& c, const Node* n, int& budget) {
         for (auto& k : n->kids) if (k->kind == Node::Elem || (k->kind == Node::Text && !k->text.empty())) return false;
     }
     for (auto& nth : c.nths) {
-        int idx = SiblingIndex(n, nth.kind == 1 || nth.kind == 3, nth.kind >= 2);
+        int idx;
+        if (nth.of) {
+            // yalnizca 'of S' secicisine uyan kardesler sayilir; ogenin kendisi de uymali
+            auto okSel = [&](const Node* k) { for (auto& s2 : *nth.of) if (Matches(s2, k)) return true; return false; };
+            if (!okSel(n) || !n->parent) return false;
+            idx = 0;
+            int found = 0;
+            const Node* p = n->parent;
+            bool fromEnd = nth.kind == 1;
+            for (size_t i = 0; i < p->kids.size(); i++) {
+                const Node* k = p->kids[fromEnd ? p->kids.size() - 1 - i : i].get();
+                if (k->kind != Node::Elem || !okSel(k)) continue;
+                idx++;
+                if (k == n) { found = idx; break; }
+            }
+            idx = found;
+        } else idx = SiblingIndex(n, nth.kind == 1 || nth.kind == 3, nth.kind >= 2);
         if (nth.a == 0) { if (idx != nth.b) return false; }
         else {
             int d = idx - nth.b;
@@ -951,8 +986,112 @@ void StyleSheet::AddRule(const std::wstring& selectorText, std::vector<Decl> dec
         r.sel = std::move(sel);
         r.decls = dp;
         r.order = order;
+        r.layer = curLayer_;
         rules.push_back(std::move(r));
     }
+}
+
+// ---------------- Kural listesi: @-kurallari, katmanlar (@layer), ic ice kurallar (CSS Nesting) ----------------
+
+// Katman adi -> sira (ilk gorunus). 0 = katmansiz (en guclu normal bildirimler).
+int StyleSheet::LayerId(const std::wstring& name) {
+    auto it = layerIds_.find(name);
+    if (it != layerIds_.end()) return it->second;
+    int id = int(layerIds_.size()) + 1;
+    layerIds_[name] = id;
+    return id;
+}
+
+// "@layer a, b" / "@layer a.b" adlari; ic ice katmanda ust katman adi on eklenir
+static std::vector<std::wstring> LayerNames(const std::wstring& preludeRaw) {
+    std::vector<std::wstring> out;
+    std::wstring rest = Trim(preludeRaw.substr(6));
+    for (auto& part : SplitTopLevel(rest, L',')) {
+        std::wstring t = Trim(part);
+        if (!t.empty()) out.push_back(ToLower(t));
+    }
+    return out;
+}
+
+// Ic ice secici: '&' ust secicilerle degistirilir; '&' yoksa ust secicinin torunu (ya da > + ~ ile iliskili)
+static std::vector<std::wstring> ResolveNested(const std::wstring& selText, const std::vector<std::wstring>& parents) {
+    std::vector<std::wstring> out;
+    auto kids = SplitTopLevel(selText, L',');
+    std::wstring parentIs;
+    if (parents.size() == 1) parentIs = parents[0];
+    else {
+        parentIs = L":is(";
+        for (size_t i = 0; i < parents.size(); i++) { if (i) parentIs += L","; parentIs += parents[i]; }
+        parentIs += L")";
+    }
+    bool expand = parents.size() * kids.size() <= 64;
+    for (auto& k0 : kids) {
+        std::wstring k = Trim(k0);
+        if (k.empty()) continue;
+        bool hasAmp = false;
+        for (size_t i = 0; i < k.size(); i++) {
+            if (k[i] == L'\\') { i++; continue; }
+            if (k[i] == L'&') { hasAmp = true; break; }
+        }
+        auto subst = [&](const std::wstring& par) {
+            if (!hasAmp) {
+                wchar_t c0 = k[0];
+                if (c0 == L'>' || c0 == L'+' || c0 == L'~') return par + L" " + k;
+                return par + L" " + k;
+            }
+            std::wstring r;
+            for (size_t i = 0; i < k.size(); i++) {
+                if (k[i] == L'\\' && i + 1 < k.size()) { r += k[i]; r += k[i + 1]; i++; continue; }
+                if (k[i] == L'&') r += par;
+                else r += k[i];
+            }
+            return r;
+        };
+        if (expand) for (auto& par : parents) out.push_back(subst(Trim(par)));
+        else out.push_back(subst(parentIs));
+    }
+    return out;
+}
+
+static std::wstring JoinSel(const std::vector<std::wstring>& v) {
+    std::wstring r;
+    for (size_t i = 0; i < v.size(); i++) { if (i) r += L","; r += v[i]; }
+    return r;
+}
+
+// Kosullu grup kurali (@media/@supports/@container/@layer/@scope/@document): icerik uygulanacak mi?
+// layerOut: @layer blogu ise katman kimligi (0 degil)
+bool StyleSheet::GroupApplies(const std::wstring& prelude, const std::wstring& preludeRaw, int& layerOut) {
+    layerOut = 0;
+    if (StartsWith(prelude, L"@media")) return MediaMatches(prelude.substr(6), vw, vh);
+    if (StartsWith(prelude, L"@supports")) return SupportsCond(prelude.substr(9), 0);
+    if (StartsWith(prelude, L"@container")) {
+        // kapsayici sorgusu: kapsayici <= gorunur alan varsayimi ile degerlendir
+        std::wstring cond = Trim(prelude.substr(10));
+        size_t par = cond.find(L'(');
+        if (par != std::wstring::npos) cond = cond.substr(par);
+        return cond.empty() || MediaMatches(cond, vw, vh);
+    }
+    if (StartsWith(prelude, L"@layer")) {
+        auto names = LayerNames(preludeRaw);
+        std::wstring full = names.empty() ? L"\x01anon" + std::to_wstring(layerIds_.size()) : names[0];
+        if (!curLayerName_.empty()) full = curLayerName_ + L"." + full;
+        layerOut = LayerId(full);
+        return true;
+    }
+    // @scope: kapsam siniri uygulanmadan (yaklasik). @starting-style uygulanmaz (yalnizca gecis baslangici).
+    return StartsWith(prelude, L"@document") || StartsWith(prelude, L"@-moz-document") || StartsWith(prelude, L"@scope");
+}
+
+// '@' ile baslayan ifade: prelude ve (varsa) blok sinirlari
+static bool ReadAtPrelude(const std::wstring& s, size_t i, size_t& j) {
+    size_t n = s.size();
+    j = i;
+    while (j < n && s[j] != L'{' && s[j] != L';') {
+        if (s[j] == L'"' || s[j] == L'\'') { wchar_t q = s[j]; j++; while (j < n && s[j] != q) { if (s[j] == L'\\') j++; j++; } }
+        if (j < n) j++;
+    }
+    return j < n;
 }
 
 void StyleSheet::ParseList(const std::wstring& s, int depth, const std::wstring& base) {
@@ -962,14 +1101,10 @@ void StyleSheet::ParseList(const std::wstring& s, int depth, const std::wstring&
         if (i >= n) break;
         if (s[i] == L'}') { i++; continue; }
         if (s[i] == L'@') {
-            size_t j = i;
-            while (j < n && s[j] != L'{' && s[j] != L';') {
-                if (s[j] == L'"' || s[j] == L'\'') { wchar_t q = s[j]; j++; while (j < n && s[j] != q) j++; }
-                if (j < n) j++;
-            }
-            std::wstring preludeRaw = Trim(s.substr(i, std::min(j, n) - i));
+            size_t j;
+            if (!ReadAtPrelude(s, i, j)) break;
+            std::wstring preludeRaw = Trim(s.substr(i, j - i));
             std::wstring prelude = ToLower(preludeRaw);
-            if (j >= n) break;
             if (s[j] == L';') {
                 if (StartsWith(prelude, L"@import") && importer && depth < 4) {
                     std::wstring rest = Trim(preludeRaw.substr(7));
@@ -986,29 +1121,57 @@ void StyleSheet::ParseList(const std::wstring& s, int depth, const std::wstring&
                     }
                     if (!url.empty() && (url[0] == L'"' || url[0] == L'\'')) url = url.substr(1, url.size() >= 2 ? url.size() - 2 : 0);
                     std::wstring media = ToLower(Trim(rest.substr(std::min(k, rest.size()))));
-                    if (StartsWith(media, L"layer")) media.clear();
+                    // @import ... layer / layer(ad): icerik o katmana girer
+                    int impLayer = 0;
+                    if (StartsWith(media, L"layer")) {
+                        std::wstring lname;
+                        size_t lp = 5;
+                        if (lp < media.size() && media[lp] == L'(') { std::wstring inner; if (ReadParen(media, lp, inner)) lname = Trim(inner); }
+                        else lname = L"\x01anon" + std::to_wstring(layerIds_.size());
+                        if (!curLayerName_.empty()) lname = curLayerName_ + L"." + lname;
+                        impLayer = LayerId(lname);
+                        media = Trim(media.substr(std::min(lp, media.size())));
+                    }
+                    if (StartsWith(media, L"supports(")) {
+                        size_t sp = 8;
+                        std::wstring inner;
+                        if (ReadParen(media, sp, inner)) { if (!SupportsCond(L"(" + inner + L")", 0)) { i = j + 1; continue; } media = Trim(media.substr(sp)); }
+                    }
                     if (!url.empty() && ToLower(url).find(L"fonts.googleapis") == std::wstring::npos && (media.empty() || MediaMatches(media, vw, vh))) {
                         std::wstring abs = base.empty() ? url : ResolveUrl(base, url);
-                        if (const std::wstring* css = importer(abs)) ParseList(StripComments(*css), depth + 1, abs);
+                        if (const std::wstring* css = importer(abs)) {
+                            int savedLayer = curLayer_;
+                            if (impLayer) curLayer_ = impLayer;
+                            ParseList(StripComments(*css), depth + 1, abs);
+                            curLayer_ = savedLayer;
+                        }
                     }
+                } else if (StartsWith(prelude, L"@layer")) {
+                    // "@layer a, b;" : katman sirasini bildir
+                    for (auto& nm : LayerNames(preludeRaw)) LayerId(curLayerName_.empty() ? nm : curLayerName_ + L"." + nm);
                 }
                 i = j + 1;
                 continue;
             }
             size_t e = MatchBrace(s, j);
             if (e == std::wstring::npos) e = n;
-            if (depth < 6) {
+            if (depth < 8) {
                 std::wstring inner = s.substr(j + 1, e - j - 1);
-                if (StartsWith(prelude, L"@media")) { if (MediaMatches(prelude.substr(6), vw, vh)) ParseList(inner, depth + 1, base); }
-                else if (StartsWith(prelude, L"@supports")) { if (SupportsCond(prelude.substr(9), 0)) ParseList(inner, depth + 1, base); }
-                else if (StartsWith(prelude, L"@container")) {
-                    // kapsayici sorgusu: kapsayici <= gorunur alan varsayimi ile degerlendir
-                    std::wstring cond = Trim(prelude.substr(10));
-                    size_t par = cond.find(L'(');
-                    if (par != std::wstring::npos) cond = cond.substr(par);
-                    if (cond.empty() || MediaMatches(cond, vw, vh)) ParseList(inner, depth + 1, base);
-                } else if (StartsWith(prelude, L"@layer") || StartsWith(prelude, L"@document") || StartsWith(prelude, L"@-moz-document") || StartsWith(prelude, L"@scope"))
-                    ParseList(inner, depth + 1, base);
+                if (StartsWith(prelude, L"@property")) ParseProperty(preludeRaw, inner);
+                else {
+                    int layer = 0;
+                    if (GroupApplies(prelude, preludeRaw, layer)) {
+                        int savedLayer = curLayer_;
+                        std::wstring savedName = curLayerName_;
+                        if (layer) {
+                            curLayer_ = layer;
+                            for (auto& kv : layerIds_) if (kv.second == layer) { curLayerName_ = kv.first; break; }
+                        }
+                        ParseList(inner, depth + 1, base);
+                        curLayer_ = savedLayer;
+                        curLayerName_ = savedName;
+                    }
+                }
                 // @font-face, @keyframes, @page, @counter-style ... atlanir
             }
             i = e + 1;
@@ -1023,13 +1186,92 @@ void StyleSheet::ParseList(const std::wstring& s, int depth, const std::wstring&
         std::wstring sel = s.substr(i, j - i);
         size_t e = MatchBrace(s, j);
         if (e == std::wstring::npos) e = n;
-        std::wstring body = s.substr(j + 1, e - j - 1);
-        auto decls = ParseDeclarations(body);
-        if (!base.empty())
-            for (auto& d : decls) if (d.value.find(L"url(") != std::wstring::npos) d.value = ResolveCssUrls(d.value, base);
-        if (!decls.empty()) AddRule(sel, std::move(decls));
+        std::vector<std::wstring> sels;
+        for (auto& p : SplitTopLevel(sel, L',')) { std::wstring t = Trim(p); if (!t.empty()) sels.push_back(t); }
+        if (!sels.empty()) ParseBody(s, j + 1, e, sels, depth, base);
         i = e + 1;
     }
+}
+
+// Stil kurali govdesi: bildirimler + ic ice kurallar/@-kurallari (belge sirasiyla eklenir)
+void StyleSheet::ParseBody(const std::wstring& s, size_t from, size_t to, const std::vector<std::wstring>& sels, int depth, const std::wstring& base) {
+    std::wstring decls;
+    auto flush = [&]() {
+        if (Trim(decls).empty()) { decls.clear(); return; }
+        auto ds = ParseDeclarations(decls);
+        decls.clear();
+        if (!base.empty())
+            for (auto& d : ds) if (d.value.find(L"url(") != std::wstring::npos) d.value = ResolveCssUrls(d.value, base);
+        if (!ds.empty()) AddRule(JoinSel(sels), std::move(ds));
+    };
+    // Hizli yol: govdede '{' yoksa (ic ice kural yok) tamami bildirimdir
+    bool nested = false;
+    for (size_t k = from; k < to; k++) {
+        wchar_t c = s[k];
+        if (c == L'"' || c == L'\'') { size_t q = k + 1; while (q < to && s[q] != c) { if (s[q] == L'\\') q++; q++; } k = q; continue; }
+        if (c == L'{') { nested = true; break; }
+    }
+    if (!nested || depth >= 10) { decls = s.substr(from, to - from); flush(); return; }
+    size_t i = from;
+    while (i < to) {
+        // bir ifade: ';' ya da '{' (ust duzeyde, parantez/dize disinda)
+        size_t k = i;
+        int paren = 0;
+        while (k < to) {
+            wchar_t c = s[k];
+            if (c == L'"' || c == L'\'') { size_t q = k + 1; while (q < to && s[q] != c) { if (s[q] == L'\\') q++; q++; } k = q + 1; continue; }
+            if (c == L'(') paren++;
+            else if (c == L')' && paren > 0) paren--;
+            else if (paren == 0 && (c == L';' || c == L'{')) break;
+            k++;
+        }
+        if (k >= to) { decls += s.substr(i, to - i); break; }
+        if (s[k] == L';') { decls += s.substr(i, k - i + 1); i = k + 1; continue; }
+        // '{': ic ice kural ya da @-kurali
+        std::wstring head = Trim(s.substr(i, k - i));
+        size_t e = MatchBrace(s, k);
+        if (e == std::wstring::npos || e > to) e = to;
+        // ozel ozellik degeri icindeki {} (--x: { ... }) bildirim sayilir
+        if (StartsWith(head, L"--") && head.find(L':') != std::wstring::npos) { decls += s.substr(i, e - i + 1); i = e + 1; continue; }
+        flush();
+        if (!head.empty() && head[0] == L'@') {
+            std::wstring prelude = ToLower(head);
+            int layer = 0;
+            if (GroupApplies(prelude, head, layer)) {
+                int savedLayer = curLayer_;
+                if (layer) curLayer_ = layer;
+                ParseBody(s, k + 1, e, sels, depth + 1, base);
+                curLayer_ = savedLayer;
+            }
+        } else if (!head.empty()) {
+            auto kids = ResolveNested(head, sels);
+            if (!kids.empty()) ParseBody(s, k + 1, e, kids, depth + 1, base);
+        }
+        i = e + 1;
+    }
+    flush();
+}
+
+// @property --ad { syntax; inherits; initial-value }: kayitli ozel ozelligin baslangic degeri
+void StyleSheet::ParseProperty(const std::wstring& preludeRaw, const std::wstring& body) {
+    std::wstring name = Trim(preludeRaw.substr(9));
+    if (!StartsWith(name, L"--")) return;
+    std::wstring init;
+    bool inherits = true;
+    for (auto& d : ParseDeclarations(body)) {
+        std::wstring pn = ToLower(d.prop);
+        if (pn == L"initial-value") init = d.value;
+        else if (pn == L"inherits") inherits = ToLower(Trim(d.value)) == L"true";
+    }
+    if (init.empty()) return;
+    std::vector<Decl> ds;
+    Decl d;
+    d.prop = name; d.value = init;
+    ds.push_back(d);
+    int savedLayer = curLayer_;
+    curLayer_ = -1;   // en zayif: herhangi bir atama ezer
+    AddRule(inherits ? L":root" : L"*", std::move(ds));
+    curLayer_ = savedLayer;
 }
 
 void StyleSheet::Add(const std::wstring& css, const std::wstring& base) {

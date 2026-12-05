@@ -26,7 +26,8 @@ struct DisplayItem {
     // Fill: dolu dikdortgen, Text: metin, HLine: cizgi, Image: resim, Stroke: cerceve,
     // BgImage: kutuya kirpilmis (dosenebilir) arka plan resmi, ClipPush/ClipPop: kirpma
     // Gradient: kutu degradesi (grad), Shadow: box-shadow (x/y/w/h golge kutusu, ix..ih asil kutu, blur)
-    enum Kind : uint8_t { Fill, Text, HLine, Image, Stroke, BgImage, ClipPush, ClipPop, Gradient, Shadow };
+    // Box: cizilmeyen isaretci - elemanin kenarlik kutusu (getBoundingClientRect, yerlesim karsilastirma)
+    enum Kind : uint8_t { Fill, Text, HLine, Image, Stroke, BgImage, ClipPush, ClipPop, Gradient, Shadow, Box };
     enum Role : uint8_t { None, TextInput, Button, Check };
     Kind kind = Fill;
     Role role = None;

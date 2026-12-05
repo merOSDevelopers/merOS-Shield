@@ -270,6 +270,18 @@ void RemoveNode(Document& doc, Node* n) {
     if (own) doc.detached.push_back(std::move(own));
 }
 
+std::wstring StyleText(const Node* n) {
+    if (n && n->cssom) {
+        std::wstring r;
+        size_t total = 0;
+        for (auto& s : *n->cssom) total += s.size() + 1;
+        r.reserve(total);
+        for (auto& s : *n->cssom) { r += s; r += L'\n'; }
+        return r;
+    }
+    return TextContent(n);
+}
+
 std::wstring TextContent(const Node* n) {
     if (n->kind == Node::Text) return n->text;
     std::wstring o;

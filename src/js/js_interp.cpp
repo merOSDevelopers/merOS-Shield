@@ -51,7 +51,8 @@ enum BindMode { B_Assign = 0, B_Var = 1, B_Let = 2, B_Const = 3, B_Param = 4 };
 
 struct In {
     Runtime& rt;
-    bool completion_ = true;   // deyim tamamlanma degerleri gerekli mi (eval/program); fonksiyon govdelerinde degil
+    bool completion_ = true;
+    Ast* discardNode_ = nullptr; // degeri kullanilmayan ifade deyimi (s += x hizli yolu kopya tutmasin)   // deyim tamamlanma degerleri gerekli mi (eval/program); fonksiyon govdelerinde degil
 
     [[noreturn]] void Throw(const wchar_t* c, const std::wstring& m) { rt.Throw(c, m); }
 
@@ -125,13 +126,17 @@ struct In {
     }
 
     static void NameFn(const Value& v, const std::wstring& name) {
-        if (v.IsObj() && v.o->IsCallable() && v.o->x && v.o->x->name.empty() && v.o->x->fn) v.o->x->name = name;
+        if (v.IsObj() && v.o->IsCallable() && v.o->x && v.o->x->name.empty() && v.o->x->fn)
+            v.o->x->name = Runtime::IsPrivateKey(name) ? name.substr(name.find(L'#')) : name;
     }
 
     // ---------- Fonksiyonlar ----------
     Obj* MakeClosure(Ast* fnNode, Env* env) {
         FuncInfo* fi = fnNode->fi;
-        Obj* f = rt.NewObject(rt.functionProto);
+        Obj* fp = rt.functionProto;
+        if (fi->isGen) { if (fi->isAsync ? rt.asyncGenFunctionProto : rt.generatorFunctionProto) fp = fi->isAsync ? rt.asyncGenFunctionProto : rt.generatorFunctionProto; }
+        else if (fi->isAsync && rt.asyncFunctionProto) fp = rt.asyncFunctionProto;
+        Obj* f = rt.NewObject(fp);
         f->cls = Cls::Function;
         ObjExtra& x = f->X();
         x.fn = fnNode;
@@ -227,6 +232,18 @@ struct In {
     void InitFields(Obj* cls, const Value& obj) {
         if (!cls->x || !cls->x->classAst) return;
         Ast* c = cls->x->classAst;
+        if (obj.IsObj() && cls->x->home) {
+            // ozel metotlar ve erisimciler ornegin kendi (gizli) ozelligidir: marka denetimi
+            for (Ast* m : c->list) {
+                if (m->isStatic || m->kind > 2 || m->flag || !m->a || !m->a->str || !Runtime::IsPrivateKey(*m->a->str)) continue;
+                const Prop* src = cls->x->home->props.Find(*m->a->str);
+                if (!src || obj.o->props.Find(*m->a->str)) continue;
+                Prop& d = obj.o->props.Put(*m->a->str);
+                d = *src;
+                d.enumerable = false;
+                if (!d.accessor) d.writable = false;
+            }
+        }
         for (Ast* m : c->list) {
             if (m->isStatic || m->kind != 3) continue;
             std::wstring key = m->flag ? rt.KeyOf(Eval(m->a, cls->x->fieldsEnv)) : *m->a->str;
@@ -326,7 +343,7 @@ struct In {
             std::wstring key = m->flag ? rt.KeyOf(Eval(m->a, cenv)) : *m->a->str;
             Obj* fn = MakeClosure(m->b, cenv);
             fn->x->home = target;
-            fn->x->name = key;
+            fn->x->name = Runtime::IsPrivateKey(key) ? key.substr(key.find(L'#')) : key;
             if (m->kind == 0) rt.DefineData(target, key, Value::O(fn), false);
             else {
                 Prop& pr = target->props.Put(key);
@@ -605,6 +622,7 @@ struct In {
         case O_Ge: { bool u; bool r = LessThan(a, b, true, u); return Value::B(!u && !r); }
         case O_In:
             if (!b.IsObj()) Throw(L"TypeError", L"Cannot use 'in' operator to search for '" + rt.KeyOf(a) + L"' in " + rt.ToStr(b));
+            if (a.IsStr() && Runtime::IsPrivateKey(*a.s)) return Value::B(b.o->props.Find(*a.s) != nullptr);   // #x in obj
             return Value::B(rt.HasProperty(b.o, rt.KeyOf(a)));
         case O_InstanceOf: return Value::B(rt.InstanceOf(a, b));
         }
@@ -614,7 +632,7 @@ struct In {
     std::wstring Describe(Ast* c) {
         switch (c->k) {
         case K::Ident: return *c->str;
-        case K::Member: return Describe(c->a) + L"." + *c->str;
+        case K::Member: return Describe(c->a) + L"." + (Runtime::IsPrivateKey(*c->str) ? c->str->substr(c->str->find(L'#')) : *c->str);
         case K::This: return L"this";
         case K::Call: return Describe(c->a) + L"(...)";
         case K::Index: return Describe(c->a) + L"[...]";
@@ -808,7 +826,17 @@ struct In {
             Obj* p = rt.NewPromise();
             try {
                 auto mod = rt.LoadModuleInternal(spec, base);
-                rt.ResolvePromise(p, Value::O(mod->namespaceObj));
+                if (mod->evalPromise && !mod->evaluated && mod->evaluating) {
+                    // ust duzey await'li modul: govde bitince ad alani ile coz
+                    Obj* ns = mod->namespaceObj;
+                    Obj* thenNs = rt.NewFunction([](Runtime& r, Obj* self, const Value&, std::vector<Value>&) -> Value {
+                        return r.Get(Value::O(self), L"\x02ns");
+                    }, L"", 1);
+                    rt.DefineData(thenNs, L"\x02ns", Value::O(ns), false);
+                    rt.PromiseThen(mod->evalPromise, Value::O(thenNs), Value(), p);
+                } else {
+                    rt.ResolvePromise(p, Value::O(mod->namespaceObj));
+                }
             } catch (JSThrow& t) {
                 rt.RejectPromise(p, t.v);
             } catch (...) {
@@ -956,6 +984,8 @@ struct In {
         // Hizli yol: yerel degiskene dize ekleme (s += x). Dizge yalnizca bu baglamada ise yerinde
         // buyutulur: dongude dize kurmak O(n^2) yerine O(n) olur.
         if (e->op == O_Add && t->k == K::Ident) {
+            const bool unused = discardNode_ == e && !completion_;   // deger kullanilmiyorsa paylasilan kopya dondurme
+            discardNode_ = nullptr;
             Atom a = NodeAtom(t);
             Binding* b = FindPlain(a, env);
             if (b && b->v.IsStr()) {
@@ -971,14 +1001,14 @@ struct In {
                         std::wstring& w = const_cast<std::wstring&>(*b2->v.s);
                         if (w.capacity() < w.size() + rs->size()) w.reserve(std::max(w.size() * 2, w.size() + rs->size()));
                         w += *rs;
-                        return completion_ ? b2->v : Value();
+                        return unused ? Value() : b2->v;
                     }
                     std::wstring r;
                     r.reserve(b2->v.s->size() + rs->size());
                     r += *b2->v.s;
                     r += *rs;
                     b2->v = Value::S(std::move(r));
-                    return completion_ ? b2->v : Value();
+                    return unused ? Value() : b2->v;
                 }
                 // baglama degisti (rhs degiskeni degistirdi vb.): genel yol, eski deger kullanilir
                 std::wstring r = *cur.s + *rs;
@@ -1002,14 +1032,14 @@ struct In {
                             std::wstring& w = const_cast<std::wstring&>(*gp2->v.s);
                             if (w.capacity() < w.size() + rs->size()) w.reserve(std::max(w.size() * 2, w.size() + rs->size()));
                             w += *rs;
-                            return completion_ ? gp2->v : Value();
+                            return unused ? Value() : gp2->v;
                         }
                         std::wstring r;
                         r.reserve(gp2->v.s->size() + rs->size());
                         r += *gp2->v.s;
                         r += *rs;
                         gp2->v = Value::S(std::move(r));
-                        return completion_ ? gp2->v : Value();
+                        return unused ? Value() : gp2->v;
                     }
                     std::wstring r = *cur.s + *rs;
                     Value v = Value::S(std::move(r));
@@ -1125,7 +1155,7 @@ struct In {
         Step();
         rt.curLine = s->line;
         switch (s->k) {
-        case K::ExprStmt: { Comp c; if (completion_) c.v = Eval(s->a, env); else Eval(s->a, env); return c; }
+        case K::ExprStmt: { Comp c; if (completion_) c.v = Eval(s->a, env); else { discardNode_ = s->a; Eval(s->a, env); } return c; }
         case K::VarDecl: {
             for (Ast* d : s->list) {
                 if (s->kind == 0) {
@@ -2532,6 +2562,9 @@ struct CoDriver {
         ++rt.depth;
         co->state = Coro::Running;
         co->outcome = Coro::OutNone;
+        // ust duzey await'li modul: devam ederken disa aktarimlar dogru module yazilsin
+        struct MG { Runtime& r; std::shared_ptr<ModuleRecord> saved; bool on; ~MG() { if (on) r.currentModule = saved; } } mg{rt, rt.currentModule, bool(co->module)};
+        if (co->module) rt.currentModule = co->module;
         struct DG { int& d; int& c; ~DG() { d--; c--; } } dg{rt.depth, rt.coroDepth};
         rt.coroDepth++;
         CallFrameGuard cfg(rt, co->fn && co->fn->x && co->fn->x->fn ? co->fn->x->fn->fi : nullptr);
@@ -2605,6 +2638,7 @@ Value CoroAwaitResume(Runtime& rt, Obj* self, const Value&, std::vector<Value>& 
 Value In::StartCoroutine(Obj* f, Env* fenv) {
     FuncInfo* fi = f->x->fn->fi;
     Coro* co = rt.Alloc<Coro>();
+    if (fi->isModuleBody) co->module = rt.currentModule;
     co->kind = fi->isGen ? (fi->isAsync ? Coro::AsyncGen : Coro::Gen) : Coro::Async;
     co->fenv = fenv;
     co->fn = f;
@@ -2652,6 +2686,33 @@ CO_NATIVE(AGenP_self) { (void)rt; (void)args; return thisV; }
 } // namespace
 
 // ---------------- Runtime koprusu ----------------
+
+Obj* Runtime::EvalModuleAsync(Script* s, Env* env) {
+    In in{*this};
+    Ast* root = s->root;
+    FuncInfo* top = root->fi;
+    struct FG { Runtime& r; const std::wstring* f; ~FG() { r.curFile = f; } } fg{*this, curFile};
+    if (top && top->file) curFile = top->file;
+    for (auto& n : top->varNames)
+        if (!HasOwn(global, n)) DefineData(global, n, Value());
+    if (currentModule) in.LinkImports(root->list, env);
+    // 'export const x = await ...': bildirimi coroutine yolunda calistir, disa aktarimi govde sonunda RefreshExports doldurur
+    for (Ast*& st : root->list) {
+        if (st->k == K::ExportDecl && st->sus && st->a && st->a->k == K::VarDecl && st->list.empty() && currentModule) {
+            for (Ast* dc : st->a->list)
+                if (dc->a && dc->a->k == K::Ident) currentModule->localExports.emplace_back(*dc->a->str, *dc->a->str);
+            st = st->a;
+        }
+    }
+    top->isAsync = true;
+    top->isModuleBody = true;
+    top->body = root;
+    Ast* fn = s->New(K::Func, root->line);
+    fn->fi = top;
+    Obj* f = MakeClosure(fn, env);
+    Value p = in.StartCoroutine(f, env);
+    return p.IsObj() ? p.o : nullptr;
+}
 
 Value Runtime::EvalAst(Ast* e, Env* env) {
     In in{*this};
@@ -2712,6 +2773,8 @@ void InstallCoroutines(Runtime& rt) {
     rt.DefineData(ap, L"\x01Symbol.asyncIterator", Value::O(rt.NewFunction(AGenP_self, L"[Symbol.asyncIterator]", 0)), false);
     rt.DefineData(ap, L"\x01Symbol.toStringTag", Value::S(L"AsyncGenerator"), false);
     rt.asyncGeneratorProto = ap;
+    if (rt.generatorFunctionProto) rt.DefineData(rt.generatorFunctionProto, L"prototype", Value::O(gp), false);
+    if (rt.asyncGenFunctionProto) rt.DefineData(rt.asyncGenFunctionProto, L"prototype", Value::O(ap), false);
 }
 
 Value Runtime::CallUser(Obj* f, const Value& thisV, std::vector<Value>& args, Obj* newTarget) {
@@ -2728,6 +2791,15 @@ Value Runtime::Construct(const Value& f, std::vector<Value>& args, Obj* newTarge
     if (!f.IsObj() || !f.o->IsCallable()) Throw(L"TypeError", ToStr(f.IsObj() ? Value::S(L"object") : f) + L" is not a constructor");
     Obj* fo = f.o;
     if (!newTarget) newTarget = fo;
+    if (fo->proxy) {
+        Obj* target = ProxyTargetOf(fo);
+        Value trap = Get(Value::O(fo->x->phandler), L"construct");
+        if (trap.IsNullish()) return Construct(Value::O(target), args, newTarget == fo ? target : newTarget);
+        std::vector<Value> a{Value::O(target), Value::O(NewArrayFrom(args)), Value::O(newTarget)};
+        Value r = Call(trap, Value::O(fo->x->phandler), a);
+        if (!r.IsObj()) Throw(L"TypeError", L"proxy [[Construct]] must return an object");
+        return r;
+    }
     if (fo->x && fo->x->boundTarget) {
         std::vector<Value> a = fo->x->boundArgs;
         a.insert(a.end(), args.begin(), args.end());

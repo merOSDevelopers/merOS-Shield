@@ -18,6 +18,7 @@ namespace mer {
 namespace js {
 
 void InstallBuiltins2(Runtime& rt); // RegExp, Date, URI, base64
+bool OrdinarySetRecv(Runtime& rt, Obj* target, const std::wstring& key, const Value& v, const Value& recv);
 Value PromiseResolveFnImpl(Runtime&, Obj*, const Value&, std::vector<Value>&);
 Value PromiseRejectFnImpl(Runtime&, Obj*, const Value&, std::vector<Value>&);
 
@@ -69,9 +70,23 @@ std::vector<Value> ListOf(Runtime& rt, const Value& o) {
     return out;
 }
 
+// Dizi olmayan this (Proxy, dizi benzeri nesne): ogeler gecici bir diziye okunur, islem
+// orada yapilir, ArrDone ile sonuc Get/Put uzerinden geri yazilir (Vue reaktif dizileri).
 Obj* ArrThis(Runtime& rt, const Value& thisV, const wchar_t* method) {
     if (thisV.IsObj() && thisV.o->cls == Cls::Array) return thisV.o;
-    rt.Throw(L"TypeError", std::wstring(L"Array.prototype.") + method + L" called on non-array");
+    if (thisV.IsObj()) return rt.NewArrayFrom(ListRaw(rt, thisV));
+    rt.Throw(L"TypeError", std::wstring(L"Array.prototype.") + method + L" called on null or undefined");
+}
+void ArrDone(Runtime& rt, const Value& thisV, Obj* a) {
+    if (thisV.IsObj() && thisV.o == a) return;
+    double oldLen = ToInteger(rt, rt.Get(thisV, L"length"));
+    size_t n = a->elems.size();
+    for (size_t i = 0; i < n; i++) {
+        if (a->elems[i].IsHole()) rt.Delete(thisV.o, std::to_wstring(i));
+        else rt.Put(thisV, std::to_wstring(i), a->elems[i]);
+    }
+    for (double i = double(n); i < oldLen; i++) rt.Delete(thisV.o, Runtime::NumToStr(i));
+    rt.Put(thisV, L"length", Value::N(double(n)));
 }
 
 size_t RelIndex(Runtime& rt, const Value& v, size_t len, size_t def) {
@@ -194,14 +209,15 @@ void DefineFromDescriptor(Runtime& rt, Obj* o, const std::wstring& key, const Va
 NATIVE(Object_defineProperty) {
     UNUSED;
     if (!A(0).IsObj()) rt.Throw(L"TypeError", L"Object.defineProperty called on non-object");
-    DefineFromDescriptor(rt, A(0).o, rt.KeyOf(A(1)), A(2));
+    std::wstring k = rt.KeyOf(A(1));
+    if (!rt.DefineOwnProp(A(0).o, k, A(2))) rt.Throw(L"TypeError", L"Cannot redefine property: " + k);
     return A(0);
 }
 NATIVE(Object_defineProperties) {
     UNUSED;
     if (!A(0).IsObj()) rt.Throw(L"TypeError", L"Object.defineProperties called on non-object");
     Obj* ps = rt.ToObject(A(1));
-    for (auto& k : rt.OwnKeys(ps, true)) DefineFromDescriptor(rt, A(0).o, k, rt.Get(Value::O(ps), k));
+    for (auto& k : rt.OwnKeys(ps, true)) rt.DefineOwnProp(A(0).o, k, rt.Get(Value::O(ps), k));
     return A(0);
 }
 NATIVE(Object_create) {
@@ -219,47 +235,62 @@ NATIVE(Object_getPrototypeOf) {
     UNUSED;
     Obj* o = rt.ToObject(A(0));
     if (A(0).IsStr()) return Value::O(rt.stringProto);
-    return o->proto ? Value::O(o->proto) : Value::Null_();
+    Obj* p = rt.ProtoOf(o);
+    return p ? Value::O(p) : Value::Null_();
 }
 NATIVE(Object_setPrototypeOf) {
     UNUSED;
+    if (!A(1).IsObj() && A(1).t != Value::Null) rt.Throw(L"TypeError", L"Object prototype may only be an Object or null");
+    if (A(0).IsObj() && !rt.SetProtoOf(A(0).o, A(1).IsObj() ? A(1).o : nullptr)) rt.Throw(L"TypeError", L"Cyclic __proto__ value");
+    return A(0);
+}
+NATIVE(Object_freeze) {
+    UNUSED;
     if (A(0).IsObj()) {
-        Obj* np = A(1).IsObj() ? A(1).o : nullptr;
-        for (Obj* p = np; p; p = p->proto) if (p == A(0).o) rt.Throw(L"TypeError", L"Cyclic __proto__ value");
-        A(0).o->proto = np;
+        Obj* o = A(0).o;
+        if (o->proxy) {   // proxy: her ozellik icin defineProperty tuzagi
+            for (auto& k : rt.AllOwnKeys(o)) {
+                Obj* d = rt.NewObject();
+                Value cur = rt.GetOwnPropDesc(o, k);
+                bool acc = cur.IsObj() && (rt.HasOwn(cur.o, L"get") || rt.HasOwn(cur.o, L"set"));
+                rt.DefineData(d, L"configurable", Value::B(false));
+                if (!acc) rt.DefineData(d, L"writable", Value::B(false));
+                rt.DefineOwnProp(o, k, Value::O(d));
+            }
+            rt.PreventExtensionsObj(o);
+        } else { o->frozen = true; o->extensible = false; }
     }
     return A(0);
 }
-NATIVE(Object_freeze) { UNUSED; if (A(0).IsObj()) { A(0).o->frozen = true; A(0).o->extensible = false; } return A(0); }
-NATIVE(Object_isFrozen) { UNUSED; return Value::B(!A(0).IsObj() || A(0).o->frozen); }
-NATIVE(Object_seal) { UNUSED; if (A(0).IsObj()) A(0).o->extensible = false; return A(0); }
-NATIVE(Object_isExtensible) { UNUSED; return Value::B(A(0).IsObj() && A(0).o->extensible); }
+NATIVE(Object_isFrozen) { UNUSED; if (A(0).IsObj() && A(0).o->proxy) return Value::B(!rt.IsExtensibleObj(A(0).o) && rt.AllOwnKeys(A(0).o).empty()); return Value::B(!A(0).IsObj() || A(0).o->frozen); }
+NATIVE(Object_seal) { UNUSED; if (A(0).IsObj()) rt.PreventExtensionsObj(A(0).o); return A(0); }
+NATIVE(Object_preventExtensions) { UNUSED; if (A(0).IsObj()) rt.PreventExtensionsObj(A(0).o); return A(0); }
+NATIVE(Object_isExtensible) { UNUSED; return Value::B(A(0).IsObj() && rt.IsExtensibleObj(A(0).o)); }
 NATIVE(Object_getOwnPropertyNames) {
     UNUSED;
     Obj* o = rt.ToObject(A(0));
     std::vector<Value> out;
-    for (auto& k : rt.OwnKeys(o, false)) out.push_back(Value::S(k));
-    if (o->cls == Cls::Array) out.push_back(Value::S(L"length"));
+    for (auto& k : rt.AllOwnKeys(o)) if (k.empty() || k[0] != L'\x01') out.push_back(Value::S(k));
     return Value::O(rt.NewArrayFrom(out));
 }
-NATIVE(Object_getOwnPropertySymbols) { UNUSED; return Value::O(rt.NewArray(0)); }
+NATIVE(Object_getOwnPropertySymbols) {
+    UNUSED;
+    Obj* o = rt.ToObject(A(0));
+    std::vector<Value> out;
+    for (auto& k : rt.AllOwnKeys(o)) if (!k.empty() && k[0] == L'\x01') out.push_back(Runtime::KeyToValue(k));
+    return Value::O(rt.NewArrayFrom(out));
+}
 NATIVE(Object_getOwnPropertyDescriptor) {
     UNUSED;
     Obj* o = rt.ToObject(A(0));
-    std::wstring k = rt.KeyOf(A(1));
-    if (!rt.HasOwn(o, k)) return Value();
-    Obj* d = rt.NewObject();
-    Prop* p = o->props.Find(k);
-    if (p && p->accessor) {
-        rt.DefineData(d, L"get", p->getter ? Value::O(p->getter) : Value());
-        rt.DefineData(d, L"set", p->setter ? Value::O(p->setter) : Value());
-    } else {
-        rt.DefineData(d, L"value", rt.Get(Value::O(o), k));
-        rt.DefineData(d, L"writable", Value::B(p ? p->writable && !o->frozen : true));
-    }
-    rt.DefineData(d, L"enumerable", Value::B(p ? p->enumerable : true));
-    rt.DefineData(d, L"configurable", Value::B(!o->frozen));
-    return Value::O(d);
+    return rt.GetOwnPropDesc(o, rt.KeyOf(A(1)));
+}
+NATIVE(Object_getOwnPropertyDescriptors) {
+    UNUSED;
+    Obj* o = rt.ToObject(A(0));
+    Obj* r = rt.NewObject();
+    for (auto& k : rt.AllOwnKeys(o)) { Value d = rt.GetOwnPropDesc(o, k); if (!d.IsUndef()) rt.DefineData(r, k, d); }
+    return Value::O(r);
 }
 NATIVE(Object_fromEntries) {
     UNUSED;
@@ -281,13 +312,15 @@ NATIVE(Object_hasOwn) { UNUSED; return Value::B(rt.HasOwn(rt.ToObject(A(0)), rt.
 NATIVE(ObjectP_isPrototypeOf) {
     UNUSED;
     if (!A(0).IsObj() || !thisV.IsObj()) return Value::B(false);
-    for (Obj* p = A(0).o->proto; p; p = p->proto) if (p == thisV.o) return Value::B(true);
+    int guard = 0;
+    for (Obj* p = rt.ProtoOf(A(0).o); p && guard < 100000; p = rt.ProtoOf(p), guard++) if (p == thisV.o) return Value::B(true);
     return Value::B(false);
 }
 NATIVE(ObjectP_propertyIsEnumerable) {
     UNUSED;
     Obj* o = rt.ToObject(thisV);
     std::wstring k = rt.KeyOf(A(0));
+    if (o->proxy) { Value d = rt.GetOwnPropDesc(o, k); return Value::B(d.IsObj() && rt.Truthy(rt.Get(d, L"enumerable"))); }
     Prop* p = o->props.Find(k);
     if (p) return Value::B(p->enumerable);
     return Value::B(rt.HasOwn(o, k));
@@ -300,6 +333,7 @@ NATIVE(ObjectP_toString) {
     Value tag = rt.Get(Value::O(o), L"\x01Symbol.toStringTag");
     if (tag.IsStr()) return Value::S(L"[object " + *tag.s + L"]");
     const wchar_t* n = L"Object";
+    if (o->proxy) return Value::S(rt.IsArrayV(Value::O(o)) ? L"[object Array]" : o->IsCallable() ? L"[object Function]" : L"[object Object]");
     switch (o->cls) {
     case Cls::Array: n = L"Array"; break;
     case Cls::Function: n = L"Function"; break;
@@ -319,13 +353,11 @@ NATIVE(ObjectP_toString) {
 }
 NATIVE(ObjectP_valueOf) { UNUSED; return Value::O(rt.ToObject(thisV)); }
 NATIVE(ObjectP_toLocaleString) { UNUSED; std::vector<Value> none; return rt.Call(rt.Get(thisV, L"toString"), thisV, none); }
-NATIVE(ObjectP_protoGet) { UNUSED; Obj* o = rt.ToObject(thisV); return o->proto ? Value::O(o->proto) : Value::Null_(); }
+NATIVE(ObjectP_protoGet) { UNUSED; Obj* o = rt.ToObject(thisV); Obj* p = rt.ProtoOf(o); return p ? Value::O(p) : Value::Null_(); }
 NATIVE(ObjectP_protoSet) {
     UNUSED;
     if (thisV.IsObj() && (A(0).IsObj() || A(0).t == Value::Null)) {
-        Obj* np = A(0).IsObj() ? A(0).o : nullptr;
-        for (Obj* p = np; p; p = p->proto) if (p == thisV.o) rt.Throw(L"TypeError", L"Cyclic __proto__ value");
-        thisV.o->proto = np;
+        if (!rt.SetProtoOf(thisV.o, A(0).IsObj() ? A(0).o : nullptr)) rt.Throw(L"TypeError", L"Cyclic __proto__ value");
     }
     return Value();
 }
@@ -340,6 +372,15 @@ NATIVE(Function_ctor) {
     Value f = rt.EvalGlobal(L"(function anonymous(" + params + L"\n) {\n" + body + L"\n})", L"Function");
     return f;
 }
+Value MakeDynFunction(Runtime& rt, std::vector<Value>& args, const wchar_t* kw) {
+    std::wstring params, body;
+    for (size_t i = 0; i + 1 < args.size(); i++) { if (i) params += L","; params += rt.ToStr(args[i]); }
+    if (!args.empty()) body = rt.ToStr(args.back());
+    return rt.EvalGlobal(std::wstring(L"(") + kw + L" anonymous(" + params + L"\n) {\n" + body + L"\n})", L"Function");
+}
+NATIVE(AsyncFunction_ctor) { UNUSED; return MakeDynFunction(rt, args, L"async function"); }
+NATIVE(GeneratorFunction_ctor) { UNUSED; return MakeDynFunction(rt, args, L"function*"); }
+NATIVE(AsyncGeneratorFunction_ctor) { UNUSED; return MakeDynFunction(rt, args, L"async function*"); }
 NATIVE(FunctionP_call) {
     UNUSED;
     std::vector<Value> rest;
@@ -367,7 +408,17 @@ NATIVE(FunctionP_bind) {
 }
 NATIVE(FunctionP_toString) {
     UNUSED;
-    std::wstring n = thisV.IsObj() && thisV.o->x ? thisV.o->x->name : L"";
+    if (!thisV.IsObj() || !thisV.o->IsCallable()) rt.Throw(L"TypeError", L"Function.prototype.toString requires that 'this' be a Function");
+    ObjExtra* x = thisV.o->x.get();
+    // kullanici kodu: spesifikasyondaki gibi kaynak metni (siniflar "class ..." ile baslar)
+    if (x && !thisV.o->proxy && !x->boundTarget) {
+        FuncInfo* fi = nullptr;
+        if (x->classAst && x->classAst->fi) fi = x->classAst->fi;
+        else if (x->fn && x->fn->fi) fi = x->fn->fi;
+        if (fi && fi->srcText && fi->srcEnd > fi->srcBegin && fi->srcEnd <= fi->srcText->size())
+            return Value::S(fi->srcText->substr(fi->srcBegin, fi->srcEnd - fi->srcBegin));
+    }
+    std::wstring n = x && !x->boundTarget ? x->name : L"";
     return Value::S(L"function " + n + L"() { [native code] }");
 }
 
@@ -384,7 +435,7 @@ NATIVE(Array_ctor) {
     }
     return Value::O(rt.NewArrayFrom(args));
 }
-NATIVE(Array_isArray) { UNUSED; return Value::B(A(0).IsObj() && A(0).o->cls == Cls::Array); }
+NATIVE(Array_isArray) { UNUSED; return Value::B(rt.IsArrayV(A(0))); }
 NATIVE(Array_from) {
     UNUSED;
     Value src = A(0);
@@ -421,23 +472,26 @@ NATIVE(ArrayP_push) {
 NATIVE(ArrayP_pop) {
     UNUSED;
     Obj* a = ArrThis(rt, thisV, L"pop");
-    if (a->elems.empty()) return Value();
+    if (a->elems.empty()) { ArrDone(rt, thisV, a); return Value(); }
     Value v = Unhole(a->elems.back());
     a->elems.pop_back();
+    ArrDone(rt, thisV, a);
     return v;
 }
 NATIVE(ArrayP_shift) {
     UNUSED;
     Obj* a = ArrThis(rt, thisV, L"shift");
-    if (a->elems.empty()) return Value();
+    if (a->elems.empty()) { ArrDone(rt, thisV, a); return Value(); }
     Value v = Unhole(a->elems.front());
     a->elems.erase(a->elems.begin());
+    ArrDone(rt, thisV, a);
     return v;
 }
 NATIVE(ArrayP_unshift) {
     UNUSED;
     Obj* a = ArrThis(rt, thisV, L"unshift");
     a->elems.insert(a->elems.begin(), args.begin(), args.end());
+    ArrDone(rt, thisV, a);
     return Value::N(double(a->elems.size()));
 }
 NATIVE(ArrayP_slice) {
@@ -457,6 +511,7 @@ NATIVE(ArrayP_splice) {
     std::vector<Value> removed(a->elems.begin() + long(start), a->elems.begin() + long(start + del));
     a->elems.erase(a->elems.begin() + long(start), a->elems.begin() + long(start + del));
     if (args.size() > 2) a->elems.insert(a->elems.begin() + long(start), args.begin() + 2, args.end());
+    ArrDone(rt, thisV, a);
     return Value::O(rt.NewArrayFrom(removed));
 }
 NATIVE(ArrayP_concat) {
@@ -464,6 +519,7 @@ NATIVE(ArrayP_concat) {
     std::vector<Value> out = ListRaw(rt, thisV);
     for (auto& v : args) {
         if (v.IsObj() && v.o->cls == Cls::Array) out.insert(out.end(), v.o->elems.begin(), v.o->elems.end());   // bosluklar korunur
+        else if (v.IsObj() && (v.o->proxy ? rt.IsArrayV(v) : rt.Truthy(rt.Get(v, L"\x01Symbol.isConcatSpreadable")))) { auto l = ListRaw(rt, v); out.insert(out.end(), l.begin(), l.end()); }
         else out.push_back(v);
         if (out.size() > 50000000) rt.Throw(L"RangeError", L"Invalid array length");
     }
@@ -486,7 +542,7 @@ NATIVE(ArrayP_toString) {
     if (thisV.IsObj() && thisV.o->cls == Cls::Array) { std::vector<Value> none; return ArrayP_join(rt, self, thisV, none); }
     return ObjectP_toString(rt, self, thisV, args);
 }
-NATIVE(ArrayP_reverse) { UNUSED; Obj* a = ArrThis(rt, thisV, L"reverse"); std::reverse(a->elems.begin(), a->elems.end()); return thisV; }
+NATIVE(ArrayP_reverse) { UNUSED; Obj* a = ArrThis(rt, thisV, L"reverse"); std::reverse(a->elems.begin(), a->elems.end()); ArrDone(rt, thisV, a); return thisV; }
 NATIVE(ArrayP_indexOf) {
     UNUSED;
     std::vector<Value> l = ListRaw(rt, thisV);
@@ -646,6 +702,7 @@ NATIVE(ArrayP_sort) {
     defined.insert(defined.end(), undefs.begin(), undefs.end());
     defined.insert(defined.end(), holes, Value::Hole());   // bosluklar en sona
     a->elems = defined;
+    ArrDone(rt, thisV, a);
     return thisV;
 }
 NATIVE(ArrayP_fill) {
@@ -653,6 +710,7 @@ NATIVE(ArrayP_fill) {
     Obj* a = ArrThis(rt, thisV, L"fill");
     size_t s = RelIndex(rt, A(1), a->elems.size(), 0), e = RelIndex(rt, A(2), a->elems.size(), a->elems.size());
     for (size_t i = s; i < e; i++) a->elems[i] = A(0);
+    ArrDone(rt, thisV, a);
     return thisV;
 }
 NATIVE(ArrayP_values) { UNUSED; return Value::O(rt.MakeIteratorFromList(ListOf(rt, thisV))); }
@@ -1006,6 +1064,33 @@ NATIVE(NumberP_toFixed) {
     std::wstring r = buf;
     if (r == L"-0" || (r.size() > 1 && r[0] == L'-' && r.find_first_not_of(L"-0.") == std::wstring::npos)) r.erase(0, 1);
     return Value::S(r);
+}
+NATIVE(NumberP_toExponential) {
+    UNUSED;
+    double d = ThisNum(rt, thisV);
+    if (std::isnan(d) || std::isinf(d)) return Value::S(Runtime::NumToStr(d));
+    char buf[200];
+    if (A(0).IsUndef()) {
+        // en kisa gosterim: sayiyi geri veren en az basamak
+        for (int p = 0; p <= 17; p++) {
+            snprintf(buf, sizeof buf, "%.*e", p, d);
+            if (std::strtod(buf, nullptr) == d) break;
+        }
+    } else {
+        int f = int(ToInteger(rt, A(0)));
+        if (f < 0 || f > 100) rt.Throw(L"RangeError", L"toExponential() argument must be between 0 and 100");
+        snprintf(buf, sizeof buf, "%.*e", f, d);
+    }
+    std::string r = buf;
+    size_t ep = r.find('e');
+    std::string mant = r.substr(0, ep), ex = r.substr(ep + 1);
+    char sign = ex[0];
+    ex = ex.substr(1);
+    while (ex.size() > 1 && ex[0] == '0') ex.erase(0, 1);
+    std::wstring w;
+    for (char c : mant + "e" + sign + ex) w += wchar_t(c);
+    if (w[0] == L'-' && d == 0) w.erase(0, 1);
+    return Value::S(w);
 }
 NATIVE(NumberP_toPrecision) {
     UNUSED;
@@ -1445,14 +1530,15 @@ struct JsonWriter {
         if (out.size() > 128u * 1024 * 1024) throw JSAbort{L"JSON çok büyük"};
         stack.push_back(v.o);
         std::wstring inner = indent + gap;
-        if (v.o->cls == Cls::Array) {
+        if (v.o->cls == Cls::Array || (v.o->proxy && rt.IsArrayV(v))) {
             out += L'[';
-            for (size_t i = 0; i < v.o->elems.size(); i++) {
+            std::vector<Value> el = v.o->proxy ? ListOf(rt, v) : v.o->elems;
+            for (size_t i = 0; i < el.size(); i++) {
                 if (i) out += L',';
                 if (!gap.empty()) out += L"\n" + inner;
-                if (!Write(v, std::to_wstring(i), v.o->elems[i], inner, out)) out += L"null";
+                if (!Write(v, std::to_wstring(i), el[i], inner, out)) out += L"null";
             }
-            if (!gap.empty() && !v.o->elems.empty()) out += L"\n" + indent;
+            if (!gap.empty() && !el.empty()) out += L"\n" + indent;
             out += L']';
         } else {
             out += L'{';
@@ -1607,15 +1693,37 @@ static Value CloneValueDeep(Runtime& rt, const Value& v, std::unordered_map<Obj*
         return Value::O(clone);
     }
     if (o->cls == Cls::TypedArray && o->x) {
-        Value bufClone = CloneValueDeep(rt, Value::O(o->x->arrayBufferObj), seen);
+        // arabellek nesnesi tembel olusturulur (.buffer okunana kadar yok olabilir)
         Obj* clone = rt.NewObject(o->proto);
         clone->cls = Cls::TypedArray;
-        clone->X().arrayBufferObj = bufClone.o;
-        clone->X().bufferData = bufClone.o->x->bufferData;
+        if (o->x->arrayBufferObj) {
+            Value bufClone = CloneValueDeep(rt, Value::O(o->x->arrayBufferObj), seen);
+            clone->X().arrayBufferObj = bufClone.o;
+            clone->X().bufferData = bufClone.o->x->bufferData;
+        } else {
+            clone->X().bufferData = o->x->bufferData ? std::make_shared<std::vector<uint8_t>>(*o->x->bufferData) : std::make_shared<std::vector<uint8_t>>();
+        }
         clone->X().byteOffset = o->x->byteOffset;
         clone->X().byteLength = o->x->byteLength;
         clone->X().typedLength = o->x->typedLength;
         clone->X().typedKind = o->x->typedKind;
+        seen[o] = clone;
+        return Value::O(clone);
+    }
+    if (o->cls == Cls::Error) {
+        Value nm = rt.Get(Value::O(o), L"name");
+        std::wstring n = nm.IsStr() ? *nm.s : L"Error";
+        static const wchar_t* known[] = {L"Error", L"EvalError", L"RangeError", L"ReferenceError", L"SyntaxError", L"TypeError", L"URIError"};
+        const wchar_t* cn = L"Error";
+        for (auto k : known) if (n == k) cn = k;
+        Obj* clone = rt.NewError(cn, rt.ToStr(rt.Get(Value::O(o), L"message")));
+        seen[o] = clone;
+        Value stk = rt.Get(Value::O(o), L"stack");
+        if (stk.IsStr()) rt.Put(Value::O(clone), L"stack", stk);
+        return Value::O(clone);
+    }
+    if (o->cls == Cls::BoolBox || o->cls == Cls::NumBox || o->cls == Cls::StrBox) {
+        Obj* clone = rt.ToObject(rt.ToPrimitive(Value::O(o), 0));
         seen[o] = clone;
         return Value::O(clone);
     }
@@ -1965,10 +2073,93 @@ NATIVE(IterP_return) {
 }
 
 // ================= Reflect =================
-NATIVE(Reflect_ownKeys) { UNUSED; return Object_getOwnPropertyNames(rt, self, thisV, args); }
-NATIVE(Reflect_has) { UNUSED; if (!A(0).IsObj()) rt.Throw(L"TypeError", L"Reflect.has called on non-object"); return Value::B(rt.HasProperty(A(0).o, rt.KeyOf(A(1)))); }
-NATIVE(Reflect_get) { UNUSED; return rt.Get(A(0), rt.KeyOf(A(1))); }
-NATIVE(Reflect_set) { UNUSED; rt.Put(A(0), rt.KeyOf(A(1)), A(2)); return Value::B(true); }
+Obj* ReflectTarget(Runtime& rt, const Value& v, const wchar_t* m) {
+    if (!v.IsObj()) rt.Throw(L"TypeError", std::wstring(L"Reflect.") + m + L" called on non-object");
+    return v.o;
+}
+NATIVE(Reflect_ownKeys) {
+    UNUSED;
+    Obj* o = ReflectTarget(rt, A(0), L"ownKeys");
+    std::vector<Value> out;
+    for (auto& k : rt.AllOwnKeys(o)) out.push_back(Runtime::KeyToValue(k));
+    return Value::O(rt.NewArrayFrom(out));
+}
+NATIVE(Reflect_has) { UNUSED; return Value::B(rt.HasProperty(ReflectTarget(rt, A(0), L"has"), rt.KeyOf(A(1)))); }
+NATIVE(Reflect_get) {
+    UNUSED;
+    Obj* o = ReflectTarget(rt, A(0), L"get");
+    std::wstring k = rt.KeyOf(A(1));
+    if (args.size() < 3) return rt.Get(A(0), k);
+    return rt.GetFrom(o, k, A(2));
+}
+NATIVE(Reflect_set) {
+    UNUSED;
+    Obj* o = ReflectTarget(rt, A(0), L"set");
+    std::wstring k = rt.KeyOf(A(1));
+    if (o->proxy) return Value::B(rt.ProxySet(o, k, A(2), args.size() > 3 ? A(3) : A(0)));
+    return Value::B(OrdinarySetRecv(rt, o, k, A(2), args.size() > 3 ? A(3) : A(0)));
+}
+NATIVE(Reflect_defineProperty) { UNUSED; return Value::B(rt.DefineOwnProp(ReflectTarget(rt, A(0), L"defineProperty"), rt.KeyOf(A(1)), A(2))); }
+NATIVE(Reflect_getOwnPropertyDescriptor) { UNUSED; return rt.GetOwnPropDesc(ReflectTarget(rt, A(0), L"getOwnPropertyDescriptor"), rt.KeyOf(A(1))); }
+NATIVE(Reflect_getPrototypeOf) { UNUSED; Obj* p = rt.ProtoOf(ReflectTarget(rt, A(0), L"getPrototypeOf")); return p ? Value::O(p) : Value::Null_(); }
+NATIVE(Reflect_setPrototypeOf) {
+    UNUSED;
+    Obj* o = ReflectTarget(rt, A(0), L"setPrototypeOf");
+    if (!A(1).IsObj() && A(1).t != Value::Null) rt.Throw(L"TypeError", L"Object prototype may only be an Object or null");
+    return Value::B(rt.SetProtoOf(o, A(1).IsObj() ? A(1).o : nullptr));
+}
+NATIVE(Reflect_isExtensible) { UNUSED; return Value::B(rt.IsExtensibleObj(ReflectTarget(rt, A(0), L"isExtensible"))); }
+NATIVE(Reflect_preventExtensions) { UNUSED; return Value::B(rt.PreventExtensionsObj(ReflectTarget(rt, A(0), L"preventExtensions"))); }
+
+// ================= Proxy =================
+NATIVE(Proxy_call) {
+    UNUSED;
+    Obj* target = rt.ProxyTargetOf(self);
+    Value trap = rt.Get(Value::O(self->x->phandler), L"apply");
+    if (trap.IsNullish()) return rt.Call(Value::O(target), thisV, args);
+    std::vector<Value> a{Value::O(target), thisV, Value::O(rt.NewArrayFrom(args))};
+    return rt.Call(trap, Value::O(self->x->phandler), a);
+}
+Obj* MakeProxy(Runtime& rt, const Value& t, const Value& h) {
+    if (!t.IsObj() || !h.IsObj()) rt.Throw(L"TypeError", L"Cannot create proxy with a non-object as target or handler");
+    Obj* p = rt.NewObject();
+    p->proto = nullptr;
+    p->proxy = true;
+    ObjExtra& x = p->X();
+    x.ptarget = t.o;
+    x.phandler = h.o;
+    if (t.o->IsCallable()) {
+        p->cls = Cls::Function;
+        x.native = Proxy_call;
+        x.ctor = true;
+        x.name = t.o->x ? t.o->x->name : std::wstring();
+    }
+    return p;
+}
+NATIVE(Proxy_ctor) {
+    UNUSED;
+    if (!rt.nativeNewTarget) rt.Throw(L"TypeError", L"Constructor Proxy requires 'new'");
+    return Value::O(MakeProxy(rt, A(0), A(1)));
+}
+NATIVE(Proxy_revoke) {
+    UNUSED;
+    if (self->x && !self->x->slots.empty() && self->x->slots[0].IsObj()) {
+        Obj* p = self->x->slots[0].o;
+        if (p->x) { p->x->ptarget = nullptr; p->x->phandler = nullptr; }
+        self->x->slots[0] = Value();
+    }
+    return Value();
+}
+NATIVE(Proxy_revocable) {
+    UNUSED;
+    Obj* p = MakeProxy(rt, A(0), A(1));
+    Obj* rv = rt.NewFunction(Proxy_revoke, L"", 0);
+    rv->X().slots.push_back(Value::O(p));
+    Obj* r = rt.NewObject();
+    rt.DefineData(r, L"proxy", Value::O(p));
+    rt.DefineData(r, L"revoke", Value::O(rv));
+    return Value::O(r);
+}
 NATIVE(Reflect_apply) { UNUSED; std::vector<Value> l = ListOf(rt, A(2)); return rt.Call(A(0), A(1), l); }
 NATIVE(Reflect_construct) { UNUSED; std::vector<Value> l = ListOf(rt, A(1)); return rt.Construct(A(0), l, A(2).IsObj() ? A(2).o : nullptr); }
 NATIVE(Reflect_deleteProperty) { UNUSED; if (!A(0).IsObj()) return Value::B(false); return Value::B(rt.Delete(A(0).o, rt.KeyOf(A(1)))); }
@@ -2062,6 +2253,258 @@ void InstallBigInt(Runtime& rt) {
     rt.ctors[L"BigInt"] = c;
 }
 
+
+// ================= Proxy cekirdegi (Runtime uyeleri) =================
+Value Runtime::KeyToValue(const std::wstring& k) {
+    if (!k.empty() && k[0] == L'\x01') { Value v; v.t = Value::Symbol; v.s = std::make_shared<const std::wstring>(k); return v; }
+    return Value::S(k);
+}
+
+Obj* Runtime::ProxyTargetOf(Obj* p) {
+    if (!p->x || !p->x->ptarget || !p->x->phandler) Throw(L"TypeError", L"Cannot perform operation on a proxy that has been revoked");
+    return p->x->ptarget;
+}
+
+namespace {
+Value ProxyTrapFn(Runtime& rt, Obj* p, const wchar_t* name, Obj*& target) {
+    target = rt.ProxyTargetOf(p);
+    Value t = rt.Get(Value::O(p->x->phandler), name);
+    if (t.IsNullish()) return Value();
+    if (!t.IsObj() || !t.o->IsCallable()) rt.Throw(L"TypeError", std::wstring(L"proxy trap '") + name + L"' is not a function");
+    return t;
+}
+Value CallTrap(Runtime& rt, Obj* p, const Value& trap, std::vector<Value> a) { return rt.Call(trap, Value::O(p->x->phandler), a); }
+} // namespace
+
+// Receiver'li siradan [[Set]] (Reflect.set ve set tuzagi olmayan proxy icin)
+bool OrdinarySetRecv(Runtime& rt, Obj* target, const std::wstring& key, const Value& v, const Value& recv) {
+    int guard = 0;
+    for (Obj* q = target; q && guard < 100000; q = q->proto, guard++) {
+        if (q->proxy) {
+            if (q == target) return rt.ProxySet(q, key, v, recv);
+            break;   // zincirdeki proxy: alici uzerinde tanimla
+        }
+        if (Prop* pr = q->props.Find(key)) {
+            if (pr->accessor) {
+                if (!pr->setter) return false;
+                std::vector<Value> a{v};
+                rt.Call(Value::O(pr->setter), recv, a);
+                return true;
+            }
+            if (!pr->writable || q->frozen) return false;
+            break;
+        }
+        if (q->cls != Cls::Object && rt.HasOwn(q, key)) break;   // dizi ogesi vb.
+    }
+    if (!recv.IsObj()) return false;
+    Obj* r = recv.o;
+    // alici bir proxy ise (Vue: Reflect.set(hedef, k, v, proxy)) defineProperty tuzagi ya da hedefe yaz
+    while (r->proxy) {
+        Obj* t2 = nullptr;
+        Value trap = ProxyTrapFn(rt, r, L"defineProperty", t2);
+        if (!trap.IsUndef()) {
+            Obj* d = rt.NewObject();
+            rt.DefineData(d, L"value", v);
+            if (!rt.HasOwn(t2, key)) {
+                rt.DefineData(d, L"writable", Value::B(true));
+                rt.DefineData(d, L"enumerable", Value::B(true));
+                rt.DefineData(d, L"configurable", Value::B(true));
+            }
+            return rt.Truthy(CallTrap(rt, r, trap, {Value::O(t2), Runtime::KeyToValue(key), Value::O(d)}));
+        }
+        r = t2;
+    }
+    if (r->frozen || (!r->extensible && !rt.HasOwn(r, key))) return false;
+    // kendi veri ozelligi olarak yaz (dizi ogeleri / length dahil)
+    if (Prop* pr = r->props.Find(key)) { if (pr->accessor || !pr->writable) return false; pr->v = v; return true; }
+    if (r->cls != Cls::Object) { rt.Put(Value::O(r), key, v); return true; }
+    r->props.Put(key).v = v;
+    return true;
+}
+
+Value Runtime::ProxyGet(Obj* p, const std::wstring& key, const Value& recv) {
+    Obj* t;
+    Value trap = ProxyTrapFn(*this, p, L"get", t);
+    if (trap.IsUndef()) return GetFrom(t, key, recv);
+    return CallTrap(*this, p, trap, {Value::O(t), KeyToValue(key), recv});
+}
+
+bool Runtime::ProxySet(Obj* p, const std::wstring& key, const Value& v, const Value& recv) {
+    Obj* t;
+    Value trap = ProxyTrapFn(*this, p, L"set", t);
+    if (trap.IsUndef()) return OrdinarySetRecv(*this, t, key, v, recv);
+    return Truthy(CallTrap(*this, p, trap, {Value::O(t), KeyToValue(key), v, recv}));
+}
+
+bool Runtime::ProxyHas(Obj* p, const std::wstring& key) {
+    Obj* t;
+    Value trap = ProxyTrapFn(*this, p, L"has", t);
+    if (trap.IsUndef()) return HasProperty(t, key);
+    return Truthy(CallTrap(*this, p, trap, {Value::O(t), KeyToValue(key)}));
+}
+
+bool Runtime::ProxyDelete(Obj* p, const std::wstring& key) {
+    Obj* t;
+    Value trap = ProxyTrapFn(*this, p, L"deleteProperty", t);
+    if (trap.IsUndef()) return Delete(t, key);
+    return Truthy(CallTrap(*this, p, trap, {Value::O(t), KeyToValue(key)}));
+}
+
+std::vector<std::wstring> Runtime::AllOwnKeys(Obj* o) {
+    std::vector<std::wstring> keys;
+    if (o->proxy) {
+        Obj* t;
+        Value trap = ProxyTrapFn(*this, o, L"ownKeys", t);
+        if (trap.IsUndef()) return AllOwnKeys(t);
+        Value r = CallTrap(*this, o, trap, {Value::O(t)});
+        if (!r.IsObj()) Throw(L"TypeError", L"CreateListFromArrayLike called on non-object");
+        for (auto& k : ListOf(*this, r)) {
+            if (!k.IsStr() && k.t != Value::Symbol) Throw(L"TypeError", L"proxy [[OwnPropertyKeys]] must return an array with only string and symbol elements");
+            keys.push_back(*k.s);
+        }
+        return keys;
+    }
+    keys = OwnKeys(o, false);
+    if (o->cls == Cls::Array || o->cls == Cls::Arguments || o->cls == Cls::StrBox) keys.push_back(L"length");
+    if (o->cls == Cls::Function && o->x) {
+        // spesifikasyon sirasi: length, name, prototype, sonra digerleri
+        std::vector<std::wstring> front;
+        for (const wchar_t* v : {L"length", L"name", L"prototype"}) {
+            if (std::wstring(v) == L"prototype" && !(o->props.Find(v) || (o->x->fn && o->x->ctor))) continue;
+            front.push_back(v);
+        }
+        std::vector<std::wstring> rest;
+        for (auto& k : keys) if (std::find(front.begin(), front.end(), k) == front.end()) rest.push_back(k);
+        front.insert(front.end(), rest.begin(), rest.end());
+        keys.swap(front);
+    }
+    o->props.ForEach([&](const std::wstring& k, const Prop&) { if (!k.empty() && k[0] == L'\x01') keys.push_back(k); });   // \x03 ozel uyeler haric
+    return keys;
+}
+
+Value Runtime::GetOwnPropDesc(Obj* o, const std::wstring& k) {
+    if (o->proxy) {
+        Obj* t;
+        Value trap = ProxyTrapFn(*this, o, L"getOwnPropertyDescriptor", t);
+        if (trap.IsUndef()) return GetOwnPropDesc(t, k);
+        Value r = CallTrap(*this, o, trap, {Value::O(t), KeyToValue(k)});
+        if (!r.IsObj() && !r.IsUndef()) Throw(L"TypeError", L"proxy getOwnPropertyDescriptor trap returned neither object nor undefined");
+        return r;
+    }
+    if (o->cls == Cls::Function && o->x && (k == L"name" || k == L"length") && !o->props.Find(k)) {
+        Obj* d = NewObject();
+        DefineData(d, L"value", Get(Value::O(o), k));
+        DefineData(d, L"writable", Value::B(false));
+        DefineData(d, L"enumerable", Value::B(false));
+        DefineData(d, L"configurable", Value::B(true));
+        return Value::O(d);
+    }
+    if (!HasOwn(o, k)) {
+        // islevlerin sanal ozellikleri
+        if (o->cls == Cls::Function && o->x && (k == L"name" || k == L"length" || (k == L"prototype" && o->x->fn && o->x->ctor))) {
+            Value v = Get(Value::O(o), k);
+            if (k != L"prototype" && !HasOwn(o, k)) {
+                Obj* d = NewObject();
+                DefineData(d, L"value", v);
+                DefineData(d, L"writable", Value::B(false));
+                DefineData(d, L"enumerable", Value::B(false));
+                DefineData(d, L"configurable", Value::B(true));
+                return Value::O(d);
+            }
+            if (!HasOwn(o, k)) return Value();
+        } else return Value();
+    }
+    Obj* d = NewObject();
+    Prop* p = o->props.Find(k);
+    if (p && p->accessor) {
+        DefineData(d, L"get", p->getter ? Value::O(p->getter) : Value());
+        DefineData(d, L"set", p->setter ? Value::O(p->setter) : Value());
+    } else {
+        DefineData(d, L"value", Get(Value::O(o), k));
+        bool w = p ? p->writable && !o->frozen : !o->frozen;
+        if (o->cls == Cls::TypedArray && k != L"length") w = true;
+        DefineData(d, L"writable", Value::B(w));
+    }
+    DefineData(d, L"enumerable", Value::B(p ? p->enumerable : k != L"length"));
+    DefineData(d, L"configurable", Value::B(!o->frozen && !(p && !p->accessor && !p->writable && !p->enumerable) && k != L"length"));
+    return Value::O(d);
+}
+
+bool Runtime::DefineOwnProp(Obj* o, const std::wstring& key, const Value& desc) {
+    if (o->proxy) {
+        Obj* t;
+        Value trap = ProxyTrapFn(*this, o, L"defineProperty", t);
+        if (trap.IsUndef()) return DefineOwnProp(t, key, desc);
+        return Truthy(CallTrap(*this, o, trap, {Value::O(t), KeyToValue(key), desc}));
+    }
+    if (o->frozen) return false;
+    // islevin tembel 'prototype' / sanal name-length ozellikleri: kismi tanimlayicidan once somutlastir
+    if (o->cls == Cls::Function && o->x && !o->props.Find(key) && (key == L"prototype" || key == L"name" || key == L"length")) {
+        Value cur = Get(Value::O(o), key);
+        if (!o->props.Find(key) && desc.IsObj() && !HasProperty(desc.o, L"value") && !HasOwn(desc.o, L"get") && !HasOwn(desc.o, L"set")) {
+            Prop& np = o->props.Put(key);
+            np.v = cur;
+            np.enumerable = false;
+            np.writable = key == L"prototype";
+        }
+    }
+    if (!o->extensible && !HasOwn(o, key)) return false;
+    if (o->cls == Cls::Array && desc.IsObj() && !HasOwn(desc.o, L"get") && !HasOwn(desc.o, L"set")) {
+        uint32_t idx = 0; bool isIdx = !key.empty() && key.size() <= 10 && key.find_first_not_of(L"0123456789") == std::wstring::npos && (key.size() == 1 || key[0] != L'0');
+        if (isIdx) { idx = uint32_t(std::stoul(key)); (void)idx; Put(Value::O(o), key, Get(desc, L"value")); return true; }
+        if (key == L"length") { if (HasProperty(desc.o, L"value")) Put(Value::O(o), key, Get(desc, L"value")); return true; }
+    }
+    DefineFromDescriptor(*this, o, key, desc);
+    return true;
+}
+
+Obj* Runtime::ProtoOf(Obj* o) {
+    if (!o->proxy) return o->proto;
+    Obj* t;
+    Value trap = ProxyTrapFn(*this, o, L"getPrototypeOf", t);
+    if (trap.IsUndef()) return ProtoOf(t);
+    Value r = CallTrap(*this, o, trap, {Value::O(t)});
+    if (!r.IsObj() && r.t != Value::Null) Throw(L"TypeError", L"proxy getPrototypeOf trap returned neither object nor null");
+    return r.IsObj() ? r.o : nullptr;
+}
+
+bool Runtime::SetProtoOf(Obj* o, Obj* np) {
+    if (o->proxy) {
+        Obj* t;
+        Value trap = ProxyTrapFn(*this, o, L"setPrototypeOf", t);
+        if (trap.IsUndef()) return SetProtoOf(t, np);
+        return Truthy(CallTrap(*this, o, trap, {Value::O(t), np ? Value::O(np) : Value::Null_()}));
+    }
+    if (o->proto == np) return true;
+    if (!o->extensible) return false;
+    for (Obj* p = np; p; p = p->proxy ? nullptr : p->proto) if (p == o) return false;
+    o->proto = np;
+    return true;
+}
+
+bool Runtime::IsExtensibleObj(Obj* o) {
+    if (!o->proxy) return o->extensible;
+    Obj* t;
+    Value trap = ProxyTrapFn(*this, o, L"isExtensible", t);
+    if (trap.IsUndef()) return IsExtensibleObj(t);
+    return Truthy(CallTrap(*this, o, trap, {Value::O(t)}));
+}
+
+bool Runtime::PreventExtensionsObj(Obj* o) {
+    if (!o->proxy) { o->extensible = false; return true; }
+    Obj* t;
+    Value trap = ProxyTrapFn(*this, o, L"preventExtensions", t);
+    if (trap.IsUndef()) return PreventExtensionsObj(t);
+    return Truthy(CallTrap(*this, o, trap, {Value::O(t)}));
+}
+
+bool Runtime::IsArrayV(const Value& v) {
+    if (!v.IsObj()) return false;
+    Obj* o = v.o;
+    for (int guard = 0; o->proxy && guard < 100000; guard++) o = ProxyTargetOf(o);
+    return o->cls == Cls::Array;
+}
+
 void InstallBuiltins(Runtime& rt) {
     Obj* g = rt.global;
     auto M = [&](Obj* o, const wchar_t* n, NativeFn f, int len) { rt.DefineMethod(o, n, f, len); };
@@ -2097,7 +2540,8 @@ void InstallBuiltins(Runtime& rt) {
     M(OC, L"isFrozen", Object_isFrozen, 1);
     M(OC, L"seal", Object_seal, 1);
     M(OC, L"isSealed", Object_isFrozen, 1);
-    M(OC, L"preventExtensions", Object_seal, 1);
+    M(OC, L"preventExtensions", Object_preventExtensions, 1);
+    M(OC, L"getOwnPropertyDescriptors", Object_getOwnPropertyDescriptors, 1);
     M(OC, L"isExtensible", Object_isExtensible, 1);
     M(OC, L"getOwnPropertyNames", Object_getOwnPropertyNames, 1);
     M(OC, L"getOwnPropertySymbols", Object_getOwnPropertySymbols, 1);
@@ -2186,7 +2630,7 @@ void InstallBuiltins(Runtime& rt) {
     rt.DefineData(NC, L"POSITIVE_INFINITY", Value::N(INFINITY), false);
     rt.DefineData(NC, L"NEGATIVE_INFINITY", Value::N(-INFINITY), false);
     rt.DefineData(NC, L"NaN", Value::N(NAN), false);
-    M(rt.numberProto, L"toString", NumberP_toString, 1); M(rt.numberProto, L"toFixed", NumberP_toFixed, 1);
+    M(rt.numberProto, L"toString", NumberP_toString, 1); M(rt.numberProto, L"toFixed", NumberP_toFixed, 1); M(rt.numberProto, L"toExponential", NumberP_toExponential, 1);
     M(rt.numberProto, L"toPrecision", NumberP_toPrecision, 1); M(rt.numberProto, L"valueOf", NumberP_valueOf, 0);
     M(rt.numberProto, L"toLocaleString", NumberP_toLocaleString, 0);
     MakeCtor(rt, L"Boolean", Boolean_ctor, 1, rt.booleanProto);
@@ -2295,14 +2739,42 @@ void InstallBuiltins(Runtime& rt) {
     M(rt.iteratorProto, L"return", IterP_return, 1);
     rt.DefineData(rt.iteratorProto, kIter, Value::O(rt.NewFunction(IterP_self, L"[Symbol.iterator]", 0)), false);
 
+    // AsyncFunction / GeneratorFunction / AsyncGeneratorFunction (global degil; Object.getPrototypeOf(async function(){}).constructor)
+    {
+        struct K3 { const wchar_t* name; NativeFn fn; Obj** slot; const wchar_t* tag; };
+        K3 ks[] = {{L"AsyncFunction", AsyncFunction_ctor, &rt.asyncFunctionProto, L"AsyncFunction"},
+                   {L"GeneratorFunction", GeneratorFunction_ctor, &rt.generatorFunctionProto, L"GeneratorFunction"},
+                   {L"AsyncGeneratorFunction", AsyncGeneratorFunction_ctor, &rt.asyncGenFunctionProto, L"AsyncGeneratorFunction"}};
+        for (auto& k : ks) {
+            Obj* proto = rt.NewObject(rt.functionProto);
+            Obj* c = rt.NewFunction(k.fn, k.name, 1, true);
+            c->proto = rt.ctors[L"Function"] ? rt.ctors[L"Function"] : c->proto;
+            Prop& pp = c->props.Put(L"prototype"); pp.v = Value::O(proto); pp.enumerable = false; pp.writable = false;
+            rt.DefineData(proto, L"constructor", Value::O(c), false);
+            rt.DefineData(proto, L"\x01Symbol.toStringTag", Value::S(k.tag), false);
+            *k.slot = proto;
+            rt.ctors[std::wstring(L"\x02") + k.name] = c;
+        }
+        if (rt.generatorProto) rt.DefineData(rt.generatorFunctionProto, L"prototype", Value::O(rt.generatorProto), false);
+        if (rt.asyncGeneratorProto) rt.DefineData(rt.asyncGenFunctionProto, L"prototype", Value::O(rt.asyncGeneratorProto), false);
+    }
+
     // Reflect
     Obj* R = rt.NewObject();
     rt.DefineData(g, L"Reflect", Value::O(R), false);
     M(R, L"ownKeys", Reflect_ownKeys, 1); M(R, L"has", Reflect_has, 2); M(R, L"get", Reflect_get, 2);
     M(R, L"set", Reflect_set, 3); M(R, L"apply", Reflect_apply, 3); M(R, L"construct", Reflect_construct, 2);
-    M(R, L"getPrototypeOf", Object_getPrototypeOf, 1); M(R, L"setPrototypeOf", Object_setPrototypeOf, 2);
-    M(R, L"defineProperty", Object_defineProperty, 3); M(R, L"deleteProperty", Reflect_deleteProperty, 2);
-    M(R, L"getOwnPropertyDescriptor", Object_getOwnPropertyDescriptor, 2);
+    M(R, L"getPrototypeOf", Reflect_getPrototypeOf, 1); M(R, L"setPrototypeOf", Reflect_setPrototypeOf, 2);
+    M(R, L"defineProperty", Reflect_defineProperty, 3); M(R, L"deleteProperty", Reflect_deleteProperty, 2);
+    M(R, L"getOwnPropertyDescriptor", Reflect_getOwnPropertyDescriptor, 2);
+    M(R, L"isExtensible", Reflect_isExtensible, 1); M(R, L"preventExtensions", Reflect_preventExtensions, 1);
+    rt.DefineData(R, L"\x01Symbol.toStringTag", Value::S(L"Reflect"), false);
+
+    // Proxy (prototype ozelligi yok)
+    Obj* PX = rt.NewFunction(Proxy_ctor, L"Proxy", 2, true);
+    rt.DefineData(g, L"Proxy", Value::O(PX), false);
+    rt.ctors[L"Proxy"] = PX;
+    M(PX, L"revocable", Proxy_revocable, 2);
 
     // Promise ic yardimcilari (GC koku olarak ctors tablosunda)
     rt.ctors[L"__resolveFn"] = rt.NewFunction(PromiseResolveFnImpl, L"resolve", 1);

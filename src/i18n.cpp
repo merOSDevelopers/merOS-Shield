@@ -12,49 +12,36 @@ namespace {
 
 std::atomic<Language> g_currentLanguage{Language::English};
 
-// merOS Shield Özgün Koyu Tema (Cyber-Slate Dark) - Yeni Sekme ve Dahili Sayfa CSS Stilleri
-const wchar_t* kPageCss =
+std::atomic<bool> g_darkTheme{false};
+
+// Dahili sayfa stilleri: Android surumuyle ayni renkler; $XX belirtecleri temaya gore doldurulur
+const wchar_t* kPageCssTpl =
     L"<style>"
-    L"body{margin:0;background:#111621;color:#f1f5f9;font-family:'Segoe UI',sans-serif}"
-    L".w{max-width:820px;margin:0 auto;padding:34px 28px 24px}"
-    L".top-bar{display:flex;justify-content:space-between;align-items:center;margin:0 0 28px}"
-    L".brand{display:flex;align-items:center;gap:14px}"
-    L".brand-orb{width:48px;height:48px;border-radius:14px;background:linear-gradient(135deg,#0ea5e9,#2563eb,#10b981);display:flex;align-items:center;justify-content:center;color:#fff;font-size:24px;font-family:'Segoe Fluent Icons','Segoe MDL2 Assets';box-shadow:0 6px 20px rgba(14,165,233,0.28)}"
-    L".brand-title{font-size:24px;font-weight:700;color:#f8fafc;margin:0;line-height:1.15}"
-    L".brand-sub{font-size:12px;color:#38bdf8;font-weight:600;margin-top:2px}"
-    L".top-actions{display:flex;align-items:center;gap:8px;font-size:12px;color:#94a3b8;background:#182030;border:1px solid #263248;border-radius:18px;padding:6px 14px}"
-    L".top-actions a{color:#38bdf8;text-decoration:none;font-weight:600}"
-    L".search-wrap{max-width:580px;margin:0 auto 34px}"
-    L".ara{display:flex;align-items:center;gap:12px;background:#182030;border:1px solid #2b3954;border-radius:26px;padding:6px 18px;box-shadow:0 8px 24px rgba(0,0,0,0.34)}"
-    L".search-ic{width:28px;height:28px;border-radius:14px;background:linear-gradient(135deg,#0284c7,#2563eb);display:flex;align-items:center;justify-content:center;color:#fff;font-family:'Segoe Fluent Icons','Segoe MDL2 Assets';font-size:13px}"
-    L".ara input[name=q]{flex:1;height:38px;padding:0 6px;border:none;border-radius:18px;font-size:15px;background:#182030;color:#f8fafc}"
-    L".tiles{display:grid;grid-template-columns:repeat(6,1fr);gap:14px;max-width:680px;margin:0 auto 34px}"
-    L".tile{display:flex;flex-direction:column;align-items:center;text-decoration:none;color:#e2e8f0}"
-    L".tile-box{width:82px;height:82px;background:#182030;border:1px solid #263248;border-radius:16px;display:flex;align-items:center;justify-content:center;margin-bottom:8px;box-shadow:0 6px 16px rgba(0,0,0,0.25)}"
-    L".tile:hover .tile-box{background:#1f2a3f;border-color:#38bdf8}"
-    L".badge{width:44px;height:44px;border-radius:12px;display:flex;align-items:center;justify-content:center;font-weight:700;font-size:16px;color:#fff}"
-    L".badge-yt{background:#e62117;color:#fff;font-size:17px}"
-    L".badge-wiki{background:#2d3748;font-family:Georgia,serif;font-size:20px}"
-    L".badge-gh{background:#0f172a;border:1px solid #334155;font-size:15px}"
-    L".badge-hn{background:#ff6600;font-family:Arial,sans-serif;font-size:18px}"
-    L".badge-cnn{background:#cc0000;font-size:12px;font-weight:800}"
-    L".badge-bbc{background:#991b1b;font-size:12px;font-weight:800}"
-    L".tile-lbl{font-size:12px;color:#cbd5e1;text-align:center}"
-    L".shield-grid{display:grid;grid-template-columns:repeat(2,1fr);gap:14px;max-width:680px;margin:0 auto 18px}"
-    L".scard{display:flex;align-items:flex-start;gap:12px;background:#161e2e;border:1px solid #243046;border-radius:14px;padding:14px 16px}"
-    L".sic{width:34px;height:34px;border-radius:10px;display:flex;align-items:center;justify-content:center;font-family:'Segoe Fluent Icons','Segoe MDL2 Assets';font-size:16px}"
-    L".sic-tls{background:#064e3b;color:#34d399}"
-    L".sic-ad{background:#1e3a8a;color:#60a5fa}"
-    L".sic-js{background:#3b0764;color:#c084fc}"
-    L".sic-dl{background:#0c4a6e;color:#38bdf8}"
-    L".stxt{flex:1}"
-    L".stitle{font-size:13px;font-weight:700;color:#f1f5f9;margin:0 0 3px}"
-    L".sdesc{font-size:12px;color:#94a3b8;line-height:1.4}"
-    L".k{background:#161e2e;border:1px solid #243046;border-radius:14px;padding:20px 24px;margin:0 0 18px}"
-    L".k h3{margin:0 0 14px;font-size:16px;color:#f8fafc;font-weight:700}"
-    L".alt{color:#94a3b8;margin:0 0 20px;font-size:14px;line-height:1.5}"
-    L"a{color:#38bdf8;text-decoration:none}"
-    L"code{background:#0f172a;border:1px solid #263248;border-radius:4px;padding:2px 6px;font-family:Consolas,monospace;font-size:13px;color:#e2e8f0}"
+    L"body{margin:0;background:$BG;color:$FG;font-family:'Segoe UI',sans-serif}"
+    L".w{max-width:760px;margin:0 auto;padding:56px 28px 36px}"
+    L".logo{width:72px;height:72px;border-radius:22px;background:linear-gradient(135deg,#2856ff,#7c3aed);margin:0 auto 16px;"
+    L"box-shadow:0 10px 28px rgba(60,70,240,.30);color:#fff;font-size:42px;font-weight:700;text-align:center;line-height:66px}"
+    L"h1{font-size:30px;font-weight:700;margin:0}"
+    L".bas{text-align:center}.bas h1{text-align:center}"
+    L".alt{color:$MU;font-size:15px;margin:6px 0 30px;line-height:1.5}.bas .alt{text-align:center}"
+    L".ara{display:flex;align-items:center;gap:10px;max-width:600px;margin:0 auto 36px;background:$CA;border:1px solid $LI;"
+    L"border-radius:28px;padding:6px 6px 6px 22px;box-shadow:0 4px 18px rgba(0,0,0,.06)}"
+    L".ara input[name=q]{flex:1;height:38px;border:none;font-size:16px;background:$CA;color:$FG}"
+    L".ara button{border:none;border-radius:22px;background:$AC;color:$BG;font-size:14px;font-weight:600;padding:11px 22px}"
+    L".kis{display:flex;flex-wrap:wrap;max-width:640px;margin:0 auto 26px}"
+    L".k{display:block;width:25%;text-align:center;margin:0 0 22px;color:$FG;font-size:13px;text-decoration:none;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}"
+    L".i{display:block;width:58px;height:58px;border-radius:19px;margin:0 auto 8px;color:#fff;font-size:24px;font-weight:700;line-height:58px;text-align:center}"
+    L".kart{background:$CA;border:1px solid $LI;border-radius:22px;padding:20px 22px;margin:0 auto 16px;max-width:600px}"
+    L".kart b{display:block;font-size:16px;margin-bottom:4px}.kart p{color:$MU;font-size:13px;margin:0 0 10px;line-height:1.5}"
+    L".cip{display:inline-block;background:$CH;color:$AC;border-radius:999px;padding:7px 13px;font-size:12px;font-weight:600;margin:6px 6px 0 0}"
+    L".dip{text-align:center;color:$MU;font-size:12px;margin-top:26px}"
+    L".hata{width:76px;height:76px;border-radius:38px;background:$CH;color:$AC;font-size:40px;font-weight:700;line-height:76px;text-align:center;margin:0 0 22px}"
+    L".u{word-wrap:break-word;color:$MU;font-size:13px}"
+    L".dugme{display:inline-block;margin-top:18px;background:$AC;color:$BG;border-radius:22px;padding:11px 24px;font-size:14px;font-weight:600;text-decoration:none}"
+    L"a{color:$AC;text-decoration:none}"
+    L"ol{margin:0;padding-left:22px;line-height:1.7}"
+    L".kart h3{margin:0 0 10px;font-size:16px}"
+    L"code{background:$CH;border-radius:6px;padding:2px 6px;font-family:Consolas,monospace;font-size:13px}"
     L"</style>";
 
 // Metin Tablosu - İngilizce (Varsayılan)
@@ -291,74 +278,63 @@ std::wstring NetErrorText(DWORD e) {
     }
 }
 
+void SetDarkTheme(bool dark) { g_darkTheme = dark; }
+bool IsDarkTheme() { return g_darkTheme; }
+
+std::wstring PageCss() {
+    bool d = g_darkTheme;
+    std::wstring css = kPageCssTpl;
+    const wchar_t* map[][2] = {{L"$BG", d ? L"#0d0f14" : L"#f5f6fa"}, {L"$FG", d ? L"#e8eaf0" : L"#171a21"}, {L"$MU", d ? L"#9aa1ad" : L"#6b7280"},
+                               {L"$CA", d ? L"#181b22" : L"#ffffff"}, {L"$LI", d ? L"#262a33" : L"#e4e7ee"}, {L"$CH", d ? L"#1f2a4d" : L"#e8edff"},
+                               {L"$AC", d ? L"#8ea6ff" : L"#3550f0"}};
+    for (auto& m : map) {
+        size_t at;
+        while ((at = css.find(m[0])) != std::wstring::npos) css.replace(at, 3, m[1]);
+    }
+    return css;
+}
+
 std::wstring GetHomePageHtml() {
     Language lang = GetCurrentLanguage();
-    bool isEn = (lang == Language::English);
-
-    std::wstring html;
-    html += L"<!doctype html><html><head><title>";
+    bool en = lang == Language::English;
+    struct Tile { const wchar_t *tr, *en, *letter, *color, *urlTr, *urlEn; };
+    static const Tile tiles[] = {
+        {L"YouTube", L"YouTube", L"Y", L"#ff2741", L"https://www.youtube.com/", L"https://www.youtube.com/"},
+        {L"Vikipedi", L"Wikipedia", L"V", L"#4b5563", L"https://tr.wikipedia.org/", L"https://en.wikipedia.org/"},
+        {L"DuckDuckGo", L"DuckDuckGo", L"D", L"#de5833", L"https://html.duckduckgo.com/html/", L"https://html.duckduckgo.com/html/"},
+        {L"GitHub", L"GitHub", L"G", L"#24292f", L"https://github.com/", L"https://github.com/"},
+        {L"Ekşi Sözlük", L"Ekşi Sözlük", L"E", L"#5aa02c", L"https://eksisozluk.com/", L"https://eksisozluk.com/"},
+        {L"BBC Türkçe", L"BBC News", L"B", L"#b80000", L"https://www.bbc.com/turkce", L"https://www.bbc.com/news"},
+        {L"Hacker News", L"Hacker News", L"H", L"#ff6600", L"https://news.ycombinator.com/", L"https://news.ycombinator.com/"},
+        {L"Stack Overflow", L"Stack Overflow", L"S", L"#f48024", L"https://stackoverflow.com/", L"https://stackoverflow.com/"},
+    };
+    std::wstring html = L"<!doctype html><html><head><title>";
     html += Get(StringId::HomeTitle, lang);
-    html += L"</title>";
-    html += kPageCss;
-    html += L"</head><body><div class=w>";
-
-    // Ust Baslik: merOS Shield Ozgun Kalkan Kimligi + Motor/Dil Rozeti
-    html += L"<div class=top-bar>";
-    html += L"<div class=brand>";
-    html += L"<div class=brand-orb>&#xEA18;</div>";
-    html += L"<div><div class=brand-title>merOS Shield</div>";
-    html += L"<div class=brand-sub>MerEngine 0.2 &nbsp;&#x00B7;&nbsp; merJS Sandbox</div></div>";
-    html += L"</div>";
-    html += L"<div class=top-actions><a href='about:engine'>MerEngine</a> &nbsp;&#x00B7;&nbsp; ";
-    if (isEn) {
-        html += L"<b>EN</b> | <a href='about:lang?tr'>TR</a>";
-    } else {
-        html += L"<a href='about:lang?en'>EN</a> | <b>TR</b>";
-    }
-    html += L"</div></div>";
-
-    // Ortalanmis Koyu Arama Kapsulu
-    html += L"<div class=search-wrap>";
-    html += L"<form class=ara action='https://html.duckduckgo.com/html/' method=get>";
-    html += L"<div class=search-ic>&#xE721;</div>";
-    html += L"<input name=q placeholder='";
+    html += L"</title>" + PageCss() + L"</head><body><div class=w><div class=bas><div class=logo>m</div><h1>merOS Shield</h1><p class=alt>";
+    html += en ? L"Light. Fast. Its own engine." : L"Hafif. Hızlı. Kendi motoru.";
+    html += L"</p></div><form class=ara action='https://html.duckduckgo.com/html/' method=get><input name=q placeholder='";
     html += Get(StringId::HomeSearchPlaceholder, lang);
-    html += L"'></form></div>";
-
-    // 6'li Hizli Erisim Kutucuklari
-    html += L"<div class=tiles>";
-    html += L"<a class=tile href='https://www.youtube.com/'><div class=tile-box><div class='badge badge-yt'>&#x25B6;</div></div><span class=tile-lbl>YouTube</span></a>";
-    if (isEn) {
-        html += L"<a class=tile href='https://en.wikipedia.org/'><div class=tile-box><div class='badge badge-wiki'>W</div></div><span class=tile-lbl>Wikipedia</span></a>";
+    html += L"'><button>";
+    html += en ? L"Search" : L"Ara";
+    html += L"</button></form><div class=kis>";
+    for (const Tile& t : tiles)
+        html += std::wstring(L"<a class=k href='") + (en ? t.urlEn : t.urlTr) + L"'><span class=i style='background:" + t.color + L"'>" + t.letter +
+                L"</span>" + (en ? t.en : t.tr) + L"</a>";
+    html += L"</div><div class=kart><b>";
+    if (en) {
+        html += L"Shield is on</b><p>Tracker and ad domains are blocked before they load; the counter in the address bar shows how many on this page.</p>"
+                L"<span class=cip>Tracker blocking</span><span class=cip>No third-party cookies</span><span class=cip>Cookies never written to disk</span>"
+                L"<span class=cip>Each tab isolated</span>";
     } else {
-        html += L"<a class=tile href='https://tr.wikipedia.org/'><div class=tile-box><div class='badge badge-wiki'>W</div></div><span class=tile-lbl>Vikipedi</span></a>";
+        html += L"Kalkan açık</b><p>İzleyici ve reklam alan adları yüklenmeden engellenir; adres satırındaki sayacı bu sayfada kaç tanesinin "
+                L"engellendiğini gösterir.</p><span class=cip>İzleyici engelleme</span><span class=cip>Üçüncü taraf çerez yok</span>"
+                L"<span class=cip>Çerezler diske yazılmaz</span><span class=cip>Her sekme yalıtılmış</span>";
     }
-    html += L"<a class=tile href='https://github.com/'><div class=tile-box><div class='badge badge-gh'>GH</div></div><span class=tile-lbl>GitHub</span></a>";
-    html += L"<a class=tile href='https://news.ycombinator.com/'><div class=tile-box><div class='badge badge-hn'>Y</div></div><span class=tile-lbl>Hacker News</span></a>";
-    html += L"<a class=tile href='https://lite.cnn.com/'><div class=tile-box><div class='badge badge-cnn'>CNN</div></div><span class=tile-lbl>CNN Lite</span></a>";
-    if (isEn) {
-        html += L"<a class=tile href='https://www.bbc.com/news'><div class=tile-box><div class='badge badge-bbc'>BBC</div></div><span class=tile-lbl>BBC News</span></a>";
-    } else {
-        html += L"<a class=tile href='https://www.bbc.com/turkce'><div class=tile-box><div class='badge badge-bbc'>BBC</div></div><span class=tile-lbl>BBC T\u00FCrk\u00E7e</span></a>";
-    }
-    html += L"</div>";
-
-    // merOS Shield Aktif Guvenlik & Motor Kalkanlari (2x2 Kompakt Grid)
-    html += L"<div class=shield-grid>";
-    if (isEn) {
-        html += L"<div class=scard><div class='sic sic-tls'>&#xE72E;</div><div class=stxt><div class=stitle>Strict HTTPS (TLS 1.3)</div><div class=sdesc>Certificate errors are never bypassed; insecure traffic is blocked.</div></div></div>";
-        html += L"<div class=scard><div class='sic sic-ad'>&#xE71A;</div><div class=stxt><div class=stitle>Tracker &amp; Ad Shield</div><div class=sdesc>Ad servers blocked, zero third-party cookies, origin-only Referer.</div></div></div>";
-        html += L"<div class=scard><div class='sic sic-js'>&#xE943;</div><div class=stxt><div class=stitle>Sandboxed merJS Engine</div><div class=sdesc>Isolated per-tab execution with strict step, memory &amp; recursion limits.</div></div></div>";
-        html += L"<div class=scard><div class='sic sic-dl'>&#xEA18;</div><div class=stxt><div class=stitle>Zero Auto-Download</div><div class=sdesc>Mixed content and unsolicited binary downloads are blocked by default.</div></div></div>";
-    } else {
-        html += L"<div class=scard><div class='sic sic-tls'>&#xE72E;</div><div class=stxt><div class=stitle>Zorunlu HTTPS (TLS 1.3)</div><div class=sdesc>Sertifika hatalar\u0131 asla atlanmaz; g\u00FCvensiz a\u011F trafi\u011Fi engellenir.</div></div></div>";
-        html += L"<div class=scard><div class='sic sic-ad'>&#xE71A;</div><div class=stxt><div class=stitle>\u0130zleyici ve Reklam Kalkan\u0131</div><div class=sdesc>Takip\u00E7i sunucular\u0131 ve 3. taraf \u00E7erezler engellenir, Referer k\u0131rp\u0131l\u0131r.</div></div></div>";
-        html += L"<div class=scard><div class='sic sic-js'>&#xE943;</div><div class=stxt><div class=stitle>Korumal\u0131 merJS Motoru</div><div class=sdesc>Her sekme kendi i\u015Flem hatt\u0131nda bellek ve ad\u0131m s\u0131n\u0131rlar\u0131yla izole \u00E7al\u0131\u015F\u0131r.</div></div></div>";
-        html += L"<div class=scard><div class='sic sic-dl'>&#xEA18;</div><div class=stxt><div class=stitle>Otomatik \u0130ndirme Korumas\u0131</div><div class=sdesc>Kar\u0131\u015F\u0131k i\u00E7erik ve izinsiz dosya indirmeleri varsay\u0131lan olarak kapal\u0131d\u0131r.</div></div></div>";
-    }
-    html += L"</div>";
-
-    html += L"</div></body></html>";
+    html += L"</div><p class=dip>MerEngine + merJS &nbsp;·&nbsp; <a href='about:engine'>";
+    html += en ? L"Engine info" : L"Motor bilgisi";
+    html += L"</a> &nbsp;·&nbsp; ";
+    html += en ? L"<b>EN</b> | <a href='about:lang?tr'>TR</a>" : L"<a href='about:lang?en'>EN</a> | <b>TR</b>";
+    html += L"</p></div></body></html>";
     return html;
 }
 
@@ -367,14 +343,14 @@ std::wstring GetEnginePageHtml() {
 
     std::wstring html;
     html += L"<!doctype html><html><head><title>MerEngine</title>";
-    html += kPageCss;
+    html += PageCss();
     html += L"</head><body><div class=w><h1>";
     html += Get(StringId::EngineTitle, lang);
     html += L"</h1><p class=alt>";
     html += Get(StringId::EngineSubtitle, lang);
     html += L"</p>";
 
-    html += L"<div class=k><h3>";
+    html += L"<div class=kart><h3>";
     html += Get(StringId::EnginePipelineTitle, lang);
     html += L"</h3><ol>";
     html += L"<li>"; html += Get(StringId::EnginePipeline1, lang); html += L"</li>";
@@ -385,7 +361,7 @@ std::wstring GetEnginePageHtml() {
     html += L"<li>"; html += Get(StringId::EnginePipeline6, lang); html += L"</li>";
     html += L"</ol></div>";
 
-    html += L"<div class=k><h3>";
+    html += L"<div class=kart><h3>";
     html += Get(StringId::EngineTestTitle, lang);
     html += L"</h3><p id=jt>";
     html += Get(StringId::EngineTestFail, lang);

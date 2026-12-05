@@ -104,6 +104,9 @@ std::wstring NetErrorText(DWORD err);
 
 // Dahili sayfa oluşturucuları
 std::wstring GetHomePageHtml();
+std::wstring PageCss();          // dahili sayfa stilleri (gecerli temaya gore)
+void SetDarkTheme(bool dark);    // Windows acik/koyu tema
+bool IsDarkTheme();
 std::wstring GetEnginePageHtml();
 
 } // namespace i18n

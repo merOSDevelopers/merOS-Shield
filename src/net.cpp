@@ -10,6 +10,8 @@
 #include <algorithm>
 #include <cwctype>
 #include <vector>
+#include <memory>
+#include <mutex>
 
 #ifndef WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY
 #define WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY 4
@@ -173,7 +175,8 @@ FetchResult FetchFile(const Url& u, size_t maxBytes) {
         return r;
     }
     DWORD attr = GetFileAttributesW(fullPath.c_str());
-    if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY) || (attr & FILE_ATTRIBUTE_REPARSE_POINT)) {
+    // Not: OneDrive "istege bagli dosyalar" yeniden ayristirma noktasidir; reddedilmez. Aygitlara karsi koruma GetFileType ile.
+    if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY)) {
         r.error = ERROR_FILE_NOT_FOUND;
         return r;
     }
@@ -185,7 +188,7 @@ FetchResult FetchFile(const Url& u, size_t maxBytes) {
         return r;
     }
     BY_HANDLE_FILE_INFORMATION fi{};
-    if (!GetFileInformationByHandle(h, &fi) || (fi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || (fi.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) {
+    if (!GetFileInformationByHandle(h, &fi) || (fi.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
         CloseHandle(h);
         r.error = ERROR_ACCESS_DENIED;
         return r;
@@ -250,6 +253,7 @@ std::wstring SanitizeExtraHeaders(const std::wstring& raw, bool stripCredentials
         for (wchar_t c : name) if (!IsValidTokenChar(c)) { validName = false; break; }
         if (!validName) continue;
         std::wstring low = ToLower(name);
+        if (low == L"content-type") continue;   // FetchOptions::contentType ile tek kez gonderilir
         if (low == L"host" || low == L"content-length" || low == L"transfer-encoding" ||
             low == L"connection" || low == L"keep-alive" || low == L"upgrade" || low == L"te" || low == L"trailer")
             continue;
@@ -344,7 +348,10 @@ FetchResult Fetch(const std::wstring& url, size_t maxBytes, const std::atomic<in
             std::wstring ua = L"User-Agent: " + curUA;
             WinHttpAddRequestHeaders(req.h, ua.c_str(), DWORD(-1L), WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE);
         }
-        DWORD feat = WINHTTP_DISABLE_AUTHENTICATION | ((opt->cookies && !crossOriginRedirect) ? 0 : WINHTTP_DISABLE_COOKIES);
+        // WinHTTP cerez kutusu alan adina gore calisir: yonlendirilen site yalnizca KENDI cerezlerini alir.
+        // Bu yuzden capraz koken yonlendirmede cerezler kapatilmaz (http->https, ornek.com->www.ornek.com oturumlari bozulurdu);
+        // yalnizca cagiranin elle ekledigi Cookie/Authorization basliklari dusurulur (SanitizeExtraHeaders).
+        DWORD feat = WINHTTP_DISABLE_AUTHENTICATION | (opt->cookies ? 0 : WINHTTP_DISABLE_COOKIES);
         WinHttpSetOption(req.h, WINHTTP_OPTION_DISABLE_FEATURE, &feat, sizeof(feat));
         DWORD logon = WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH; // Windows kimlik bilgisi sizdirma yok
         WinHttpSetOption(req.h, WINHTTP_OPTION_AUTOLOGON_POLICY, &logon, sizeof(logon));
@@ -400,8 +407,12 @@ FetchResult Fetch(const std::wstring& url, size_t maxBytes, const std::atomic<in
                 r.error = ERROR_WINHTTP_REDIRECT_FAILED;
                 return r;
             }
-            if (!IsSameOrigin(firstUrl, next)) crossOriginRedirect = true;
-            curReferer = ReferrerFor(u.ToString(), next.ToString());
+            if (!IsSameOrigin(firstUrl, next)) {
+                crossOriginRedirect = true;
+                // Referer yonlendirmede ara adresle degistirilmez; capraz kokende yalnizca koken kalir
+                Url ref = ParseUrl(curReferer);
+                if (ref.ok && !IsSameOrigin(ref, next)) curReferer = ref.Origin() + L"/";
+            }
             if (status == 303 || ((status == 301 || status == 302) && ToUpper(curMethod) == L"POST")) {
                 curMethod = L"GET";
                 curBody.clear();
@@ -442,6 +453,12 @@ FetchResult Fetch(const std::wstring& url, size_t maxBytes, const std::atomic<in
 
         r.finalUrl = u.ToString();
 
+        uint64_t total = 0;
+        if (opt->progress) {
+            DWORD cl = 0, clsz = sizeof(cl);
+            if (WinHttpQueryHeaders(req.h, WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &cl, &clsz, WINHTTP_NO_HEADER_INDEX)) total = cl;
+            opt->progress(0, total);
+        }
         std::vector<char> buf(64 * 1024);
         for (;;) {
             if (cancel && cancel->load() != expected) { r.error = ERROR_WINHTTP_OPERATION_CANCELLED; return r; }
@@ -454,6 +471,7 @@ FetchResult Fetch(const std::wstring& url, size_t maxBytes, const std::atomic<in
                 break;
             }
             r.body.append(buf.data(), got);
+            if (opt->progress) opt->progress(r.body.size(), total);
         }
         r.ok = true;
         return r;
@@ -498,6 +516,107 @@ std::wstring DecodeBody(const std::string& b, const std::wstring& contentType) {
     std::wstring w = Convert(b, 0, CP_UTF8, true);
     if (!w.empty() || b.empty()) return w;
     return Convert(b, 0, 1254, false); // gecersiz UTF-8 ise Turkce Windows kod sayfasi
+}
+
+// ---------------- WebSocket (WinHTTP, RFC 6455) ----------------
+// Baglanti kurma ve alma engelleyicidir (is parcaciginda cagrilir); gonderme/kapatma sayfa is
+// parcacigindan yapilir. WinHTTP ayni anda bir alma + bir gonderme islemine izin verir.
+struct WsConn {
+    HINTERNET conn = nullptr, ws = nullptr;
+    std::mutex mu;                  // gonderme/kapatma/iptal sirasi
+    std::atomic<bool> aborted{false};
+    ~WsConn() {
+        if (ws) WinHttpCloseHandle(ws);
+        if (conn) WinHttpCloseHandle(conn);
+    }
+};
+
+WsOpenResult WsOpen(const std::wstring& url, const std::wstring& protocols, const std::wstring& origin, const std::wstring& extraHeaders) {
+    WsOpenResult r;
+    if (!g_session) NetInit();
+    std::wstring hu = url;
+    if (StartsWith(ToLower(hu), L"wss://")) hu = L"https://" + hu.substr(6);
+    else if (StartsWith(ToLower(hu), L"ws://")) hu = L"http://" + hu.substr(5);
+    Url u = ParseUrl(hu);
+    if (!u.ok || (u.scheme != L"http" && u.scheme != L"https") || !g_session) { r.error = ERROR_WINHTTP_UNRECOGNIZED_SCHEME; return r; }
+    auto c = std::make_shared<WsConn>();
+    c->conn = WinHttpConnect(g_session, u.host.c_str(), INTERNET_PORT(u.port), 0);
+    if (!c->conn) { r.error = GetLastError(); return r; }
+    H req(WinHttpOpenRequest(c->conn, L"GET", u.path.c_str(), nullptr, WINHTTP_NO_REFERER, WINHTTP_DEFAULT_ACCEPT_TYPES,
+                             u.IsSecure() ? WINHTTP_FLAG_SECURE : 0));
+    if (!req.h) { r.error = GetLastError(); return r; }
+    DWORD redirPol = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+    WinHttpSetOption(req.h, WINHTTP_OPTION_REDIRECT_POLICY, &redirPol, sizeof(redirPol));
+    DWORD feat = WINHTTP_DISABLE_AUTHENTICATION | WINHTTP_DISABLE_COOKIES;
+    WinHttpSetOption(req.h, WINHTTP_OPTION_DISABLE_FEATURE, &feat, sizeof(feat));
+    DWORD logon = WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH;
+    WinHttpSetOption(req.h, WINHTTP_OPTION_AUTOLOGON_POLICY, &logon, sizeof(logon));
+    if (!WinHttpSetOption(req.h, WINHTTP_OPTION_UPGRADE_TO_WEB_SOCKET, nullptr, 0)) { r.error = GetLastError(); return r; }
+    std::wstring hdrs = i18n::GetAcceptLanguageHeader();
+    if (!origin.empty()) hdrs += L"Origin: " + StripHeaderCtl(origin) + L"\r\n";
+    if (!protocols.empty()) hdrs += L"Sec-WebSocket-Protocol: " + StripHeaderCtl(protocols) + L"\r\n";
+    if (!extraHeaders.empty()) hdrs += SanitizeExtraHeaders(extraHeaders, false);
+    if (!WinHttpSendRequest(req.h, hdrs.c_str(), DWORD(-1L), WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
+        !WinHttpReceiveResponse(req.h, nullptr)) { r.error = GetLastError(); return r; }
+    DWORD status = 0, sz = sizeof(status);
+    WinHttpQueryHeaders(req.h, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, WINHTTP_HEADER_NAME_BY_INDEX, &status, &sz, WINHTTP_NO_HEADER_INDEX);
+    r.status = status;
+    if (status != 101) { r.error = ERROR_WINHTTP_INVALID_SERVER_RESPONSE; return r; }
+    wchar_t pbuf[512]; DWORD plen = sizeof(pbuf);
+    if (WinHttpQueryHeaders(req.h, WINHTTP_QUERY_CUSTOM, L"Sec-WebSocket-Protocol", pbuf, &plen, WINHTTP_NO_HEADER_INDEX))
+        r.protocol.assign(pbuf, plen / sizeof(wchar_t));
+    c->ws = WinHttpWebSocketCompleteUpgrade(req.h, 0);
+    if (!c->ws) { r.error = GetLastError(); return r; }
+    DWORD inf = 0;   // acik baglantida iletiler arasi bekleme sinirsiz (canli akislar)
+    WinHttpSetOption(c->ws, WINHTTP_OPTION_RECEIVE_TIMEOUT, &inf, sizeof(inf));
+    r.conn = c;
+    return r;
+}
+
+int WsReceive(WsConn& c, std::string& data, bool& binary, int& code, std::string& reason) {
+    data.clear(); binary = false; code = 1006; reason.clear();
+    std::vector<char> buf(64 * 1024);
+    for (;;) {
+        if (c.aborted.load() || !c.ws) return -1;
+        DWORD got = 0;
+        WINHTTP_WEB_SOCKET_BUFFER_TYPE type;
+        DWORD err = WinHttpWebSocketReceive(c.ws, buf.data(), DWORD(buf.size()), &got, &type);
+        if (err != ERROR_SUCCESS || c.aborted.load()) return -1;
+        if (type == WINHTTP_WEB_SOCKET_CLOSE_BUFFER_TYPE) {
+            USHORT st = 0; char rb[WINHTTP_WEB_SOCKET_MAX_CLOSE_REASON_LENGTH + 1]; DWORD rl = 0;
+            if (WinHttpWebSocketQueryCloseStatus(c.ws, &st, rb, sizeof(rb) - 1, &rl) == ERROR_SUCCESS) {
+                code = st ? int(st) : 1005;
+                reason.assign(rb, rl);
+            }
+            return 1;
+        }
+        if (data.size() + got > 64u * 1024 * 1024) return -1;   // asiri buyuk ileti
+        data.append(buf.data(), got);
+        binary = type == WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE || type == WINHTTP_WEB_SOCKET_BINARY_FRAGMENT_BUFFER_TYPE;
+        if (type == WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE || type == WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE) return 0;
+    }
+}
+
+bool WsSend(WsConn& c, const std::string& data, bool binary) {
+    std::lock_guard<std::mutex> lk(c.mu);
+    if (c.aborted.load() || !c.ws) return false;
+    return WinHttpWebSocketSend(c.ws, binary ? WINHTTP_WEB_SOCKET_BINARY_MESSAGE_BUFFER_TYPE : WINHTTP_WEB_SOCKET_UTF8_MESSAGE_BUFFER_TYPE,
+                                data.empty() ? nullptr : const_cast<char*>(data.data()), DWORD(data.size())) == ERROR_SUCCESS;
+}
+
+void WsClose(WsConn& c, int code, const std::string& reason) {
+    std::lock_guard<std::mutex> lk(c.mu);
+    if (c.aborted.load() || !c.ws) return;
+    std::string rs = reason.substr(0, WINHTTP_WEB_SOCKET_MAX_CLOSE_REASON_LENGTH);
+    // Shutdown: kapatma cercevesini gonderir; karsi tarafin kapatmasi alma dongusune CLOSE olarak gelir
+    WinHttpWebSocketShutdown(c.ws, USHORT(code), rs.empty() ? nullptr : const_cast<char*>(rs.data()), DWORD(rs.size()));
+}
+
+void WsAbort(WsConn& c) {
+    std::lock_guard<std::mutex> lk(c.mu);
+    if (c.aborted.exchange(true)) return;
+    // bekleyen WinHttpWebSocketReceive ERROR_WINHTTP_OPERATION_CANCELLED ile doner
+    if (c.ws) { WinHttpCloseHandle(c.ws); c.ws = nullptr; }
 }
 
 std::wstring NetErrorText(DWORD e) {

@@ -79,7 +79,9 @@ struct Style {
     std::wstring family = L"segoe ui";
     uint8_t align = 0;            // 0 sol, 1 orta, 2 sag
     bool pre = false, nowrap = false;
-    float lineHeight = 1.3f;      // carpan (lineHeightPx > 0 ise o kullanilir)
+    float lineHeight = -1;        // carpan; < 0: 'normal' (yazi tipinin kendi satir yuksekligi); lineHeightPx > 0 ise o kullanilir
+    float letterSpacing = 0;      // letter-spacing (px, kalitimla gecer)
+    float wordSpacing = 0;        // word-spacing (px, kalitimla gecer)
     float lineHeightPx = 0;
     uint8_t listType = 0;         // 0 disk, 1 sayi, 2 yok, 3 daire, 4 kare
     uint8_t textTransform = 0;    // 0 yok, 1 BUYUK, 2 kucuk, 3 Bas Harf

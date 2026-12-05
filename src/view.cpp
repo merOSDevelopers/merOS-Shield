@@ -490,7 +490,7 @@ const DisplayItem* PageView::Hit(int px, int py) const {
     float y = float(py) * 96.f / dpi_ / zoom_ + scroll_;
     for (size_t i = layout_->items.size(); i-- > 0;) {
         const DisplayItem& d = layout_->items[i];
-        if (d.link < 0 && d.node < 0) continue;
+        if ((d.link < 0 && d.node < 0) || d.kind == DisplayItem::Box) continue;
         if (x >= d.x && x <= d.x + d.w && y >= d.y && y <= d.y + std::max(d.h, 2.f)) return &d;
     }
     return nullptr;

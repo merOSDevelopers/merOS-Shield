@@ -12,11 +12,13 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace mer {
 struct Node;
 struct Document;
+struct Style;
 class StyleSheet;
 
 namespace js {
@@ -207,12 +209,16 @@ struct ObjExtra {
     TypedKind typedKind = TypedKind::None;
     // Uretec / async fonksiyon durumu (askiya alinabilir govde)
     struct Coro* coro = nullptr;
+    // Proxy (ptarget == nullptr: iptal edilmis)
+    Obj* ptarget = nullptr;
+    Obj* phandler = nullptr;
 };
 
 struct Obj : Cell {
     Cls cls = Cls::Object;
     bool extensible = true;
     bool frozen = false;
+    bool proxy = false;                   // Proxy nesnesi: hedef/isleyici x->ptarget / x->phandler
     Obj* proto = nullptr;
     PropMap props;
     std::vector<Value> elems;             // Array / Arguments yogun ogeleri
@@ -278,6 +284,7 @@ struct CoFrame {
 
 struct CoReq { int mode = 0; Value v; Obj* promise = nullptr; };   // async uretec istek kuyrugu
 
+struct ModuleRecord;
 struct Coro : Cell {
     enum Kind : uint8_t { Gen = 1, Async = 2, AsyncGen = 3 };
     enum State : uint8_t { Start, SuspYield, Running, SuspAwait, Done };
@@ -290,6 +297,7 @@ struct Coro : Cell {
     Obj* promise = nullptr;        // async fonksiyonun dondurdugu Promise
     std::vector<CoFrame> frames;
     std::vector<CoReq> queue;
+    std::shared_ptr<ModuleRecord> module;   // ust duzey await'li modul govdesi: devamda currentModule'u geri yukle
     // Son biten alt cercevenin sonucu
     Value res;
     uint8_t rct = 0;
@@ -314,6 +322,10 @@ public:
     virtual std::wstring Resolve(const std::wstring& rel) = 0;
     virtual void ViewportSize(double& w, double& h) = 0;
     virtual bool NodeRect(const Node* n, double& x, double& y, double& w, double& h) = 0;
+    // Hesaplanmis stil (getComputedStyle); yoksa nullptr. Gerekirse yeniden stil hesaplar.
+    virtual const Style* NodeStyle(const Node* n) { (void)n; return nullptr; }
+    // Kutuyu yerlesimi zorlamadan ver (getComputedStyle icin; eski olabilir)
+    virtual bool NodeRectNoLayout(const Node* n, double& x, double& y, double& w, double& h) { return NodeRect(n, x, y, w, h); }
     virtual void SetUrlNoNav(const std::wstring& url) = 0;         // history.pushState
     virtual void HistoryGo(int delta) = 0;
     virtual void RequestScript(Node* scriptNode, const std::wstring& url) = 0; // dinamik <script src>
@@ -327,6 +339,9 @@ public:
     virtual bool OverMemory() { return false; }
     // meros-yt: kaynakli <video> (YouTube yerel oynaticisi) yalnizca merOS YouTube sayfalarinda
     virtual bool YouTubeStreamAllowed() { return false; }
+    // Ag istegini arka planda calistir: 'work' baska bir is parcaciginda (Runtime'a DOKUNMAZ), 'done' sonra
+    // sayfanin kendi is parcaciginda calisir (ardindan mikro gorevler + stil). false: desteklenmiyor -> eszamanli.
+    virtual bool RunAsync(std::function<void()> work, std::function<void()> done) { (void)work; (void)done; return false; }
 };
 
 struct Timer { int id; double due; double interval; Value fn; std::vector<Value> args; };
@@ -346,6 +361,7 @@ struct ModuleRecord {
     Env* env = nullptr;
     bool evaluated = false;
     bool evaluating = false;
+    Obj* evalPromise = nullptr;    // ust duzey await: govde bitince cozulur (dinamik import bunu bekler)
     std::unordered_map<std::wstring, Value> exports;
     std::vector<std::pair<std::wstring, std::wstring>> localExports; // (disa aktarilan ad, yerel ad)
     void RefreshExports();   // govde bittikten sonra yerel baglarin son degerlerini al
@@ -386,6 +402,8 @@ public:
     double NextTimerDue() const;                 // ms, yoksa -1
     void RunDueTimers(double nowMs);
     void FireLoadEvents();                       // DOMContentLoaded + load
+    void FireLinkLoads(const std::wstring* onlyUrl);    // <link> stylesheet/preload 'load' olaylari
+    std::unordered_set<const Node*> linkLoadFired;
     bool DispatchClick(Node* target);            // false: varsayilan eylem (link) engellendi
     // Fare konumlu tiklama: client (gorunur alan) ve page (belge) koordinatlari, CSS px
     bool DispatchClickAt(Node* target, double clientX, double clientY, double pageX, double pageY);
@@ -396,6 +414,9 @@ public:
     void ScriptLoaded(Node* scriptNode, bool ok);   // dinamik betik sonrasi load/error olayi
     void MaybeGC();
     double Now() const;
+    // Ana bilgisayarin (tarayici) gorevi: JS cagiran geri cagirma (async fetch sonucu vb.) tek gorev olarak
+    // calisir: adim butcesi, yakalanmayan hata raporu, mikro gorevler, GC.
+    void RunHostTask(const wchar_t* where, const std::function<void()>& fn);
 
     bool dirty = false;          // DOM degisti: yeniden stil + yerlesim gerekli
     std::wstring pendingNav;     // location.href = ...
@@ -443,6 +464,23 @@ public:
     bool Delete(Obj* o, const std::wstring& key);
     std::vector<std::wstring> OwnKeys(Obj* o, bool onlyEnumerable);
 
+    // --------- Proxy / Reflect (proxy duyarli nesne islemleri) ---------
+    Obj* ProxyTargetOf(Obj* p);                                   // iptal edilmisse TypeError
+    Value ProxyGet(Obj* p, const std::wstring& key, const Value& recv);
+    bool ProxySet(Obj* p, const std::wstring& key, const Value& v, const Value& recv);
+    bool ProxyHas(Obj* p, const std::wstring& key);
+    bool ProxyDelete(Obj* p, const std::wstring& key);
+    std::vector<std::wstring> AllOwnKeys(Obj* o);                 // dizeler + semboller (Reflect.ownKeys sirasi)
+    Value GetOwnPropDesc(Obj* o, const std::wstring& key);        // tanimlayici nesne ya da undefined
+    bool DefineOwnProp(Obj* o, const std::wstring& key, const Value& desc);
+    Obj* ProtoOf(Obj* o);
+    bool SetProtoOf(Obj* o, Obj* np);
+    bool IsExtensibleObj(Obj* o);
+    bool PreventExtensionsObj(Obj* o);
+    bool IsArrayV(const Value& v);                                // Array.isArray (proxy hedefine bakar)
+    static Value KeyToValue(const std::wstring& k);               // ozellik anahtari -> dize ya da sembol
+    static bool IsPrivateKey(const std::wstring& k);              // sinif ozel uyesi ("\x03..#ad")
+
     Value Call(const Value& f, const Value& thisV, std::vector<Value>& args);
     Value Construct(const Value& f, std::vector<Value>& args, Obj* newTarget = nullptr);
 
@@ -468,6 +506,8 @@ public:
         *numberProto = nullptr, *booleanProto = nullptr, *errorProto = nullptr, *regexpProto = nullptr,
         *dateProto = nullptr, *promiseProto = nullptr, *mapProto = nullptr, *setProto = nullptr,
         *symbolProto = nullptr, *iteratorProto = nullptr, *bigintProto = nullptr;
+    // async function / function* / async function* nesnelerinin prototipleri (ctors[] ile GC'ye bagli)
+    Obj *asyncFunctionProto = nullptr, *generatorFunctionProto = nullptr, *asyncGenFunctionProto = nullptr;
     Obj *arrayBufferProto = nullptr, *typedArrayProto = nullptr, *dataViewProto = nullptr;
     Obj *eventTargetProto = nullptr, *nodeProto = nullptr, *elementProto = nullptr, *textProto = nullptr, *documentProto = nullptr,
         *styleProto = nullptr, *classListProto = nullptr, *eventProto = nullptr, *storageProto = nullptr,
@@ -511,6 +551,15 @@ public:
     bool inTask = false;
 
     // Yorumlayici
+    // Arka plan islemlerinin (async fetch/XHR) beklettigi degerler: GC koku. Pin -> kimlik, Unpin -> degerler
+    std::unordered_map<uint64_t, std::vector<Value>> asyncPins;
+    // Ana bilgisayar kaynaklari (WebSocket baglantilari vb.): Runtime ile birlikte yok edilir (iptal)
+    std::unordered_map<int, std::shared_ptr<void>> hostObjs;
+    int nextHostObj = 1;
+    uint64_t nextPin = 1;
+    uint64_t Pin(std::vector<Value> v) { uint64_t id = nextPin++; asyncPins[id] = std::move(v); return id; }
+    std::vector<Value> Unpin(uint64_t id) { std::vector<Value> v; auto it = asyncPins.find(id); if (it != asyncPins.end()) { v.swap(it->second); asyncPins.erase(it); } return v; }
+    std::unordered_map<std::wstring, Obj*> tagProtos;   // etiket -> HTMLxxxElement.prototype (ctors uzerinden erisilir)
     Obj* nativeNewTarget = nullptr;              // yerel kurucu 'new' ile mi cagrildi
     bool (*exoticGet)(Runtime&, Obj*, const std::wstring&, Value&) = nullptr;
     bool (*exoticSet)(Runtime&, Obj*, const std::wstring&, const Value&) = nullptr;
@@ -547,6 +596,10 @@ public:
     Obj* NewRegExp(const std::wstring& src, const std::wstring& flags);
     Value GetFrom(Obj* start, const std::wstring& key, const Value& recv);
     Value EvalAst(Ast* e, Env* env);
+    // Ust duzey await iceren modul govdesini async olarak calistir; govde bitince cozulen Promise doner
+    Obj* EvalModuleAsync(struct Script* s, Env* env);
+    // Modul govdesini calistir (await yoksa esanli); disa aktarimlari doldurur
+    void EvaluateModuleBody(struct Script* s, const std::shared_ptr<ModuleRecord>& mod);
     void BeginTask();
     void EndTask();
     void Report(const std::wstring& where, const JSThrow& t);

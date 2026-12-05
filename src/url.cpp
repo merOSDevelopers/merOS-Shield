@@ -60,19 +60,19 @@ bool ContainsEncodedNull(const std::wstring& s) {
     return false;
 }
 
+// Nokta parcasi: "." / "%2e" (buyuk-kucuk harf duyarsiz)
+bool IsDotSeg(const std::wstring& g) { std::wstring l = ToLower(g); return l == L"." || l == L"%2e"; }
+bool IsDotDotSeg(const std::wstring& g) {
+    std::wstring l = ToLower(g);
+    return l == L".." || l == L".%2e" || l == L"%2e." || l == L"%2e%2e";
+}
+
 std::wstring NormalizePath(const std::wstring& pIn) {
-    // pIn: "/a/./b/../c" (sorgu yok). %2e, %2f, %5c ve '\' dizin gecislerini onceden normallestir.
-    std::wstring p;
-    p.reserve(pIn.size());
-    for (size_t k = 0; k < pIn.size(); k++) {
-        if (pIn[k] == L'\\') { p += L'/'; continue; }
-        if (pIn[k] == L'%' && k + 2 < pIn.size()) {
-            wchar_t c1 = LowerC(pIn[k + 1]), c2 = LowerC(pIn[k + 2]);
-            if (c1 == L'2' && c2 == L'e') { p += L'.'; k += 2; continue; }
-            if ((c1 == L'2' && c2 == L'f') || (c1 == L'5' && c2 == L'c')) { p += L'/'; k += 2; continue; }
-        }
-        p += pIn[k];
-    }
+    // pIn: "/a/./b/../c" (sorgu yok). WHATWG URL: '\\' bolu sayilir; "%2e" yalnizca tum parca ise nokta sayilir.
+    // %2F / %5C bolu DEGILDIR (cozulurse farkli bir adres istenir, orn. GitLab "grup%2Fproje"); yerel dosya
+    // okuyucu (FetchFile) cozulmus yoldaki ".." parcalarini ayrica reddeder.
+    std::wstring p = pIn;
+    for (auto& c : p) if (c == L'\\') c = L'/';
     std::vector<std::wstring> segs;
     size_t i = 1;
     bool trailing = false;
@@ -81,8 +81,8 @@ std::wstring NormalizePath(const std::wstring& pIn) {
         if (j == std::wstring::npos) j = p.size();
         std::wstring seg = p.substr(i, j - i);
         bool last = (j == p.size());
-        if (seg == L".") { if (last) trailing = true; }
-        else if (seg == L"..") {
+        if (IsDotSeg(seg)) { if (last) trailing = true; }
+        else if (IsDotDotSeg(seg)) {
             bool keepDriveRoot = (segs.size() == 1 && segs[0].size() == 2 && iswalpha(segs[0][0]) && segs[0][1] == L':');
             if (!segs.empty() && !keepDriveRoot) segs.pop_back();
             if (last) trailing = true;
@@ -125,12 +125,13 @@ std::wstring Url::ToString() const {
 
 Url ParseUrl(const std::wstring& in) {
     Url u;
-    if (ContainsEncodedNull(in)) return u;
+    if (in.find(L'\0') != std::wstring::npos) return u;
     std::wstring s;
     for (wchar_t c : Trim(in)) if (c != L'\t' && c != L'\n' && c != L'\r') s += c;
-    if (ContainsEncodedNull(s)) return u;
     std::wstring sch;
     if (!HasScheme(s, &sch)) return u;
+    // yerel dosya yollarinda kodlanmis NUL (%00) ile uzanti/yol kirpma hilesi
+    if (ToLower(sch) == L"file" && ContainsEncodedNull(s)) return u;
     u.scheme = sch;
     size_t p = sch.size() + 1;
 

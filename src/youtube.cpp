@@ -417,6 +417,131 @@ std::wstring Page(const std::wstring& title, const std::wstring& body) {
 
 } // namespace
 
+std::wstring YouTubeHybridScript(bool tr) {
+    std::wstring t1 = tr ? L"Video hazırlanıyor…" : L"Preparing video…";
+    std::wstring t2 = tr ? L"Video oynatılamadı" : L"Couldn't play the video";
+    std::wstring t3 = tr ? L"Sessiz" : L"Muted";
+    std::wstring t4 = tr ? L"Ses" : L"Sound";
+    std::wstring t5 = tr ? L"Sistem tarayıcısında aç" : L"Open in system browser";
+    std::wstring js = LR"JS((function () {
+  'use strict';
+  if (window.__merosYtHybrid) return;
+  window.__merosYtHybrid = true;
+  var T1 = '@T1@', T2 = '@T2@', T3 = '@T3@', T4 = '@T4@', T5 = '@T5@';
+  var cur = null, box = null, v = null, ui = {};
+  var KAL = [360, 480, 720, 1080], kal = 720;
+  try { var x = parseInt(localStorage.getItem('merosKalite'), 10); if (KAL.indexOf(x) >= 0) kal = x; } catch (e) {}
+  function vidId() {
+    try {
+      var u = new URL(location.href);
+      if (u.pathname === '/watch') { var id = u.searchParams.get('v'); return id && /^[\w-]{11}$/.test(id) ? id : null; }
+      var m = /^\/(?:shorts|live|embed)\/([\w-]{11})/.exec(u.pathname);
+      return m ? m[1] : null;
+    } catch (e) { return null; }
+  }
+  function startTime() {
+    try {
+      var t = new URL(location.href).searchParams.get('t');
+      if (!t) return 0;
+      if (/^\d+$/.test(t)) return +t;
+      var m = /^(?:(\d+)h)?(?:(\d+)m)?(?:(\d+)s)?$/.exec(t);
+      return m ? (+(m[1] || 0)) * 3600 + (+(m[2] || 0)) * 60 + (+(m[3] || 0)) : 0;
+    } catch (e) { return 0; }
+  }
+  function host() {
+    return document.querySelector('#movie_player') || document.querySelector('.html5-video-player') ||
+           document.querySelector('#player-container-inner') || document.querySelector('ytd-player') || document.querySelector('#player');
+  }
+  function fmt(x) { x = Math.max(0, Math.floor(x || 0)); var h = Math.floor(x / 3600), m = Math.floor(x % 3600 / 60), n = x % 60; return (h ? h + ':' + (m < 10 ? '0' : '') : '') + m + ':' + (n < 10 ? '0' : '') + n; }
+  function el(tag, css, txt) { var e = document.createElement(tag); if (css) e.style.cssText = css; if (txt) e.textContent = txt; return e; }
+  function draw() {
+    if (!v) return;
+    var du = v.duration > 0 && v.duration !== Infinity ? v.duration : 0;
+    ui.z.textContent = fmt(v.currentTime) + ' / ' + fmt(du);
+    ui.f.style.width = (du ? Math.min(100, v.currentTime / du * 100) : 0) + '%';
+    var bu = v.buffered;
+    if (bu && bu.length && du) ui.t.style.width = Math.min(100, bu.end(bu.length - 1) / du * 100) + '%';
+    ui.b.textContent = v.paused ? '▶' : '❚❚';
+  }
+  function say(m) { ui.d.textContent = m; ui.d.style.display = m ? 'block' : 'none'; }
+  function build(id) {
+    if (box && box.parentNode) box.parentNode.removeChild(box);
+    box = el('div', 'position:absolute;left:0;top:0;right:0;bottom:0;z-index:2147483000;background:#000;overflow:hidden');
+    box.className = 'meros-yt-hibrit';
+    v = el('video', 'position:absolute;left:0;top:0;width:100%;height:calc(100% - 40px);display:block;background:#000');
+    v.setAttribute('data-max-height', String(kal));
+    v.setAttribute('data-hl', document.documentElement.lang || 'tr');
+    v.autoplay = true;
+    ui.d = el('div', 'position:absolute;left:0;right:0;top:45%;text-align:center;color:#fff;font:15px sans-serif', T1);
+    var bar = el('div', 'position:absolute;left:0;right:0;bottom:0;height:40px;background:#111;display:flex;align-items:center;gap:10px;padding:0 10px;color:#fff;font:13px sans-serif');
+    ui.b = el('button', 'background:none;border:0;color:#fff;font-size:16px;cursor:pointer;width:28px', '❚❚');
+    ui.z = el('span', 'min-width:96px', '0:00');
+    ui.c = el('div', 'flex:1;height:6px;background:#444;position:relative;cursor:pointer;border-radius:3px');
+    ui.t = el('div', 'position:absolute;left:0;top:0;bottom:0;width:0;background:#777;border-radius:3px');
+    ui.f = el('div', 'position:absolute;left:0;top:0;bottom:0;width:0;background:#f00;border-radius:3px');
+    ui.c.appendChild(ui.t); ui.c.appendChild(ui.f);
+    ui.s = el('button', 'background:none;border:1px solid #555;color:#fff;border-radius:4px;padding:2px 8px;cursor:pointer', T4);
+    ui.q = el('button', 'background:none;border:1px solid #555;color:#fff;border-radius:4px;padding:2px 8px;cursor:pointer', kal + 'p');
+    bar.appendChild(ui.b); bar.appendChild(ui.z); bar.appendChild(ui.c); bar.appendChild(ui.s); bar.appendChild(ui.q);
+    box.appendChild(v); box.appendChild(ui.d); box.appendChild(bar);
+    function toggle() { if (v.paused || v.ended) v.play(); else v.pause(); draw(); }
+    ['timeupdate', 'play', 'pause', 'progress', 'durationchange', 'seeked'].forEach(function (e) { v.addEventListener(e, draw); });
+    v.addEventListener('waiting', function () { say(T1); });
+    v.addEventListener('playing', function () { say(''); });
+    v.addEventListener('canplay', function () { if (!v.paused) say(''); });
+    v.addEventListener('error', function () {
+      say(T2 + (v.error && v.error.message ? ': ' + v.error.message : ''));
+      var a = el('a', 'color:#8ab4f8;margin-left:10px', T5); a.href = 'meros-yt-play:' + id; ui.d.appendChild(a);
+    });
+    var st = startTime();
+    v.addEventListener('loadedmetadata', function g() { v.removeEventListener('loadedmetadata', g); if (st > 0) v.currentTime = st; });
+    v.addEventListener('click', toggle); ui.b.addEventListener('click', toggle);
+    ui.c.addEventListener('click', function (e) {
+      var r = ui.c.getBoundingClientRect(), du = v.duration > 0 ? v.duration : 0;
+      if (!r.width || e.clientX === undefined || !du) return;
+      var p = Math.max(0, Math.min(1, (e.clientX - r.left) / r.width));
+      v.currentTime = p * du; draw();
+    });
+    ui.s.addEventListener('click', function () { v.muted = !v.muted; ui.s.textContent = v.muted ? T3 : T4; });
+    ui.q.addEventListener('click', function () {
+      kal = KAL[(KAL.indexOf(kal) + 1) % KAL.length]; ui.q.textContent = kal + 'p';
+      try { localStorage.setItem('merosKalite', String(kal)); } catch (e) {}
+      var ta = v.currentTime, oy = !v.paused;
+      v.setAttribute('data-max-height', String(kal)); v.src = 'meros-yt:' + id;
+      v.addEventListener('loadedmetadata', function g2() { v.removeEventListener('loadedmetadata', g2); if (ta > 0) v.currentTime = ta; if (oy) v.play(); });
+    });
+    v.src = 'meros-yt:' + id;
+  }
+  function tick() {
+    var id = vidId(), h = host();
+    if (!id || !h) {
+      if (box && box.parentNode) box.parentNode.removeChild(box);
+      if (v) { try { v.pause(); v.removeAttribute('src'); } catch (e) {} }
+      box = null; v = null; cur = null;
+      return;
+    }
+    // YouTube'un kendi videosunu sustur ve durdur (ayni anda iki ses olmasin)
+    var own = h.querySelectorAll('video');
+    for (var i = 0; i < own.length; i++) if (own[i] !== v) { try { own[i].muted = true; if (!own[i].paused) own[i].pause(); } catch (e) {} }
+    if (cur !== id || !box || !h.contains(box)) {
+      if (getComputedStyle(h).position === 'static') h.style.position = 'relative';
+      if (cur !== id || !v) build(id);
+      h.appendChild(box);
+      cur = id;
+    }
+    draw();
+  }
+  setInterval(tick, 700);
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', tick); else tick();
+})();)JS";
+    auto rep = [&](const std::wstring& k, const std::wstring& val) {
+        size_t p = js.find(k);
+        if (p != std::wstring::npos) js.replace(p, k.size(), val);
+    };
+    rep(L"@T1@", t1); rep(L"@T2@", t2); rep(L"@T3@", t3); rep(L"@T4@", t4); rep(L"@T5@", t5);
+    return js;
+}
+
 bool IsYouTubeUrl(const std::wstring& url) {
     Url u = ParseUrl(url);
     if (!u.ok || (u.scheme != L"https" && u.scheme != L"http")) return false;

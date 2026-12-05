@@ -29,6 +29,7 @@ struct Piece {
     float ascent = 0;             // atom/resim: taban cizgisi ustundeki yukseklik
     float shift = 0;              // sub/super kaydirmasi (+ asagi)
     uint8_t valign = 0;           // 0 taban, 1 orta
+    float ls = 0;                 // letter-spacing (her harften sonra)
     int anchor = -1;              // absolute oge statik konum isareti (deferStore_ indeksi)
     size_t deferFrom = 0, deferTo = 0;  // atom icinde ertelenen absolute ogeler
     float imgH = 0;
@@ -80,7 +81,7 @@ public:
         ProcessAbs(rootCB_, 0);
         ProcessAbs(fixedCB_, 0);
         float maxBottom = h;
-        for (auto& it : out_.items) if (it.kind != DisplayItem::ClipPop && it.kind != DisplayItem::ClipPush) maxBottom = std::max(maxBottom, std::min(it.y + it.h, h + 20000.f));
+        for (auto& it : out_.items) if (it.kind != DisplayItem::ClipPop && it.kind != DisplayItem::ClipPush && it.kind != DisplayItem::Box) maxBottom = std::max(maxBottom, std::min(it.y + it.h, h + 20000.f));
         out_.height = std::max(h, maxBottom);
         if (hasZ_)
             std::stable_sort(out_.items.begin(), out_.items.end(), [](const DisplayItem& a, const DisplayItem& b) { return a.zIndex < b.zIndex; });
@@ -113,6 +114,7 @@ private:
     float vw_ = 1280, vh_ = 800, curDefiniteH_ = -1.f;
     bool hasZ_ = false;
     size_t work_ = 0;             // kotu niyetli sayfalara karsi is siniri
+    mutable int pctStretchBudget_ = 300;   // yuzde yukseklikli cocuk icin esnetme yeniden yerlesimi (sayfa basina)
 
     // ---- sozde ogeler (::before / ::after) ----
     std::deque<std::unique_ptr<Node>> fake_;
@@ -545,6 +547,8 @@ private:
         }
         float bx = x + ml;
         size_t itemStart = out_.items.size();
+        size_t boxMark = Reserve();   // elemanin kutusu (cizilmez; kaydirmalarla birlikte tasinir)
+        out_.items[boxMark].kind = DisplayItem::Box;
         float radius = s.radiusPct ? 1e6f : s.radius;
         bool paint = !s.hidden;
         uint32_t bgc = s.bg;
@@ -611,7 +615,8 @@ private:
             std::vector<const Node*> one{n};
             bool savedBoxed = controlBoxed_;
             controlBoxed_ = true;
-            ch = InlineRun(one, cx, cy, cw, s, depth);
+            if (n->name == L"select") { Style s2 = s; s2.lineHeight = -1; s2.lineHeightPx = 0; ch = InlineRun(one, cx, cy, cw, s2, depth); }
+            else ch = InlineRun(one, cx, cy, cw, s, depth);
             controlBoxed_ = savedBoxed;
             forceInputW_ = saved;
         } else if (s.display == Style::Table) ch = TableContent(n, cx, cy, cw, depth);
@@ -634,6 +639,10 @@ private:
         if (s.maxHeight.u == Len::Px) ch = std::min(ch, std::max(0.f, s.maxHeight.v - (s.borderBox ? vextra : 0)));
 
         float bh = bt + pt + ch + pb + bb;
+        if (boxMark < out_.items.size()) {
+            DisplayItem& d = out_.items[boxMark];
+            d.x = bx; d.y = y; d.w = outer; d.h = bh; d.node = RealId(n) == n->id ? n->id : -1;   // sozde ogeler: yok
+        }
         if (bgIdx != size_t(-1)) {
             DisplayItem& d = out_.items[bgIdx];
             d.x = bx; d.y = y; d.w = outer; d.h = bh; d.color = bgc; d.radius = std::min(radius, std::min(outer, bh) / 2);
@@ -767,9 +776,15 @@ private:
     // ---------------- Satir ici akis ----------------
 
     float LineH(const Style& s, const FontMetrics& fm) const {
-        (void)fm;
         if (s.lineHeightPx > 0) return s.lineHeightPx;
+        if (s.lineHeight < 0) return fm.height > 0 ? fm.height : s.fontSize * 1.2f;   // normal: yazi tipinin satir yuksekligi
         return s.fontSize * s.lineHeight;
+    }
+    // letter-spacing / word-spacing ile metin genisligi
+    float SpacedWidth(int f, const std::wstring& t, const Style& s) {
+        float w = tm_.Width(f, t);
+        if (s.letterSpacing != 0) w += s.letterSpacing * float(t.size());
+        return w;
     }
 
     int AddLink(const std::wstring& href) {
@@ -789,6 +804,7 @@ private:
         if (pc.size() > 200000) return;
         int f = tm_.Font(s);
         FontMetrics fm = tm_.Metrics(f);
+        fm.space += s.letterSpacing + s.wordSpacing;
         float lh = LineH(s, fm);
         uint32_t bg = (s.display == Style::Inline && !s.inlineBlock) ? s.bg : 0;
         bool invisible = s.hidden || s.textHidden;
@@ -806,7 +822,8 @@ private:
             p.node = node;
             p.invisible = invisible;
             p.shift = shift;
-            p.w = tm_.Width(f, p.text);
+            p.ls = s.letterSpacing;
+            p.w = SpacedWidth(f, p.text, s);
             pc.push_back(std::move(p));
             space = false;
         };
@@ -957,7 +974,17 @@ private:
                 if (s.width.Def()) minW = std::max(20.f, R(s.width, curWidth_) - (s.borderBox ? 0.f : 0.f));
             }
             Piece p;
-            p.font = tm_.Font(a); p.fm = tm_.Metrics(p.font); p.lh = LineH(a, p.fm) + 6;
+            p.font = tm_.Font(a); p.fm = tm_.Metrics(p.font);
+            // Yazar CSS'i dolgu/kenarlik verdiyse (Box ciziyor) icerik yuksekligi tam satir yuksekligidir;
+            // aksi halde Chrome'un varsayilan dolgu+kenarligi (1px+2px) kadar pay
+            bool authorFrame = controlBoxed_ && (s.bw[0] > 0 || s.bw[2] > 0 || R(s.p[0], 0) > 0 || R(s.p[2], 0) > 0);
+            p.lh = LineH(a, p.fm) + (authorFrame || role == DisplayItem::Check ? 0.f : 6.f);
+            if (t == L"textarea") {
+                int rows = 2;
+                if (auto* rw = n->Attr(L"rows")) { int r = _wtoi(rw->c_str()); if (r > 0 && r < 200) rows = r; }
+                p.lh = LineH(a, p.fm) * float(rows) + (authorFrame ? 0.f : 6.f);
+                if (!s.width.Def()) { minW = a.fontSize * 0.55f * 20.f; if (auto* cl = n->Attr(L"cols")) { int c = _wtoi(cl->c_str()); if (c > 0 && c < 400) minW = float(c) * a.fontSize * 0.55f; } }
+            }
             p.text = label; p.color = a.color; p.bg = a.bg; p.link = link;
             p.spaceBefore = space; p.canBreak = space;
             p.role = role;
@@ -991,6 +1018,7 @@ private:
             a.display = Style::Inline;
             a.inlineBlock = false;
             a.bg = 0xFFEEF0F4;
+            a.lineHeight = -1; a.lineHeightPx = 0;   // <select> line-height'i yok sayar (yazi tipinin normal yuksekligi)
             TextPieces(first + L" ▾", a, link, pc, space, n->id);
             return;
         }
@@ -1280,12 +1308,29 @@ private:
                     float sp = (prevLink == p.link && prevEnd >= 0 && p.spaceBefore) ? px - prevEnd : 0;
                     FillRect(px - 2 - sp, ty, p.w + 4 + sp, p.fm.height, p.bg);
                 }
-                DisplayItem d;
-                d.kind = DisplayItem::Text;
-                d.role = p.role;
-                d.x = px; d.y = ty; d.w = p.w; d.h = p.fm.height;
-                d.color = p.color; d.font = p.font; d.link = p.link; d.text = p.text; d.node = p.node;
-                out_.items.push_back(std::move(d));
+                if (p.ls != 0 && p.role == DisplayItem::None && p.text.size() > 1 && p.text.size() < 400) {
+                    // letter-spacing: harf harf ciz (cizici harf araligini bilmiyor)
+                    float cxp = px;
+                    for (size_t ci = 0; ci < p.text.size(); ci++) {
+                        size_t n = (p.text[ci] >= 0xD800 && p.text[ci] < 0xDC00 && ci + 1 < p.text.size()) ? 2 : 1;
+                        std::wstring ch = p.text.substr(ci, n);
+                        float cw = tm_.Width(p.font, ch);
+                        DisplayItem d;
+                        d.kind = DisplayItem::Text;
+                        d.x = cxp; d.y = ty; d.w = cw; d.h = p.fm.height;
+                        d.color = p.color; d.font = p.font; d.link = p.link; d.text = std::move(ch); d.node = p.node;
+                        out_.items.push_back(std::move(d));
+                        cxp += cw + p.ls;
+                        ci += n - 1;
+                    }
+                } else {
+                    DisplayItem d;
+                    d.kind = DisplayItem::Text;
+                    d.role = p.role;
+                    d.x = px; d.y = ty; d.w = p.w; d.h = p.fm.height;
+                    d.color = p.color; d.font = p.font; d.link = p.link; d.text = p.text; d.node = p.node;
+                    out_.items.push_back(std::move(d));
+                }
                 float thick = std::max(1.f, p.fm.height / 18.f);
                 if (p.underline) {
                     float ux = (prevLink == p.link && prevEnd >= 0 && p.spaceBefore) ? prevEnd : px;
@@ -1501,11 +1546,12 @@ private:
                     const Style& s = St(k);
                     int f = tm_.Font(s);
                     std::wstring word;
+                    auto take = [&]() { Transform(word, s.textTransform, true); best = std::max(best, SpacedWidth(f, word, s)); word.clear(); };
                     for (wchar_t ch : c->text) {
-                        if (IsWS(ch)) { if (!word.empty()) { best = std::max(best, tm_.Width(f, word)); word.clear(); } }
+                        if (IsWS(ch)) { if (!word.empty()) take(); }
                         else word += ch;
                     }
-                    if (!word.empty()) best = std::max(best, tm_.Width(f, word));
+                    if (!word.empty()) take();
                     return;
                 }
                 if (c->kind != Node::Elem) return;
@@ -1536,11 +1582,14 @@ private:
     void MaxContentText(const Node* k, const Style& s, float& best, float& cur, bool& sp) {
         int f = tm_.Font(s);
         FontMetrics fm = tm_.Metrics(f);
+        fm.space += s.letterSpacing + s.wordSpacing;
         std::wstring word;
         auto addWord = [&]() {
             if (word.empty()) return;
             if (sp && cur > 0) cur += fm.space;
-            cur += tm_.Width(f, word);
+            for (auto& c : word) if (c == 0xA0) c = L' ';
+            Transform(word, s.textTransform, true);
+            cur += SpacedWidth(f, word, s);
             word.clear();
             sp = false;
         };
@@ -1593,7 +1642,7 @@ private:
         std::vector<const Node*> run;     // anonim metin ogesi
         float basis = 0, floor = 0, maxW = 1e9f, grow = 0, shrink = 1;
         float ml = 0, mr = 0, mt = 0, mb = 0;
-        bool mlAuto = false, mrAuto = false;
+        bool mlAuto = false, mrAuto = false, mtAuto = false, mbAuto = false;
         int order = 0;
         float width = 0;
     };
@@ -1631,6 +1680,7 @@ private:
             it.n = k;
             it.ml = R(ks.m[3], w); it.mr = R(ks.m[1], w); it.mt = R(ks.m[0], w); it.mb = R(ks.m[2], w);
             it.mlAuto = ks.m[3].u == Len::Auto; it.mrAuto = ks.m[1].u == Len::Auto;
+            it.mtAuto = ks.m[0].u == Len::Auto; it.mbAuto = ks.m[2].u == Len::Auto;
             float extra = R(ks.p[1], w) + R(ks.p[3], w) + ks.bw[1] + ks.bw[3];
             float basis;
             if (ks.flexBasis.Def() && !(ks.flexBasis.u == Len::Px && ks.flexBasis.v == 0 && ks.flexGrow == 0)) {
@@ -1687,8 +1737,25 @@ private:
     bool NeedsStretch(const FlexItem& it) const {
         if (!it.n) return false;
         const Style& ks = St(it.n);
-        if (ks.height.Def()) return false;
-        return (ks.bg >> 24) || ks.bw[0] > 0 || ks.bw[2] > 0 || ks.bgImage || ks.flex || ks.gridCols || ks.radius > 0 || ks.bw[1] > 0;
+        if (ks.height.Def() || it.mtAuto || it.mbAuto) return false;
+        if ((ks.bg >> 24) || ks.bw[0] > 0 || ks.bw[2] > 0 || ks.bgImage || ks.grad || ks.shadows || ks.flex || ks.gridCols || ks.radius > 0 || ks.bw[1] > 0) return true;
+        // yuksekligi yuzde olan cocuk (Bootstrap .h-100 kartlar): esnetilmis yukseklige gore yeniden yerlesmeli.
+        // Derin ic ice flex'lerde (YouTube) bu yeniden yerlesim ustel buyuyebilir: sayfa basina butce.
+        if (pctStretchBudget_ <= 0) return false;
+        for (auto& k : it.n->kids) {
+            if (k->kind != Node::Elem || k->id < 0 || size_t(k->id) >= S_.size()) continue;
+            const Style& cs = St(k.get());
+            if (cs.display != Style::None && (cs.height.u == Len::Pct || cs.minHeight.u == Len::Pct || (cs.height.u == Len::Calc && cs.height.p != 0))) return true;
+        }
+        return false;
+    }
+    // Yeniden yerlesim gerektirmeyen esnetme: yalnizca kutu isaretcisinin yuksekligi (getBoundingClientRect)
+    void StretchMarker(size_t from, size_t to, const Node* n, float h) {
+        if (!n) return;
+        for (size_t q = from; q < to && q < out_.items.size(); q++) {
+            DisplayItem& d = out_.items[q];
+            if (d.kind == DisplayItem::Box && d.node == n->id) { if (h > d.h) d.h = h; return; }
+        }
     }
 
     float FlexRow(const Node* n, float x, float y, float w, size_t depth, float crossH) {
@@ -1795,16 +1862,27 @@ private:
             if (crossH >= 0 && singleLine && (!cs.flexWrap || j == items.size())) lineH = std::max(lineH, crossH);
             bool needStretch = false;
             for (auto& pl : placed) if (alignOf(items[pl.k]) == 0 && lineH - pl.h > 0.5f && NeedsStretch(items[pl.k])) needStretch = true;
+            if (needStretch) pctStretchBudget_--;
             if (needStretch) {
                 Discard(lineStart, lineDefer);
                 float lh2 = placeLine(lineH);
                 lineH = std::max(lineH, lh2);
             }
             for (auto& pl : placed) {
-                uint8_t al = alignOf(items[pl.k]);
-                if (al == 1 || al == 2) {
-                    float off = al == 1 ? (lineH - pl.h) / 2 : lineH - pl.h;
+                const FlexItem& it = items[pl.k];
+                uint8_t al = alignOf(it);
+                float freeH = lineH - pl.h;
+                // capraz eksende otomatik kenar bosluklari (my-auto): bos alani yutar, hizalamayi gecersiz kilar
+                if (it.mtAuto || it.mbAuto) {
+                    float off = it.mtAuto && it.mbAuto ? freeH / 2 : it.mtAuto ? freeH : 0;
                     if (off > 0.5f) Shift(pl.start, pl.end, 0, off);
+                    continue;
+                }
+                if (al == 1 || al == 2) {
+                    float off = al == 1 ? freeH / 2 : freeH;
+                    if (off > 0.5f) Shift(pl.start, pl.end, 0, off);
+                } else if (al == 0 && freeH > 0.5f && it.n && !St(it.n).height.Def()) {
+                    StretchMarker(pl.start, pl.end, it.n, lineH - it.mt - it.mb);
                 }
             }
             cy += lineH;

@@ -46,6 +46,7 @@ struct FuncInfo {
     Ast* body = nullptr;           // Block ya da (exprBody ise) ifade
     bool arrow = false, exprBody = false, usesArgs = false, isAsync = false, isGen = false;
     bool simpleParams = true;
+    bool isModuleBody = false;     // ust duzey await'li modul govdesi (EvalModuleAsync)
     std::wstring name;
     std::vector<std::wstring> varNames;   // yukari tasinan var adlari
     std::vector<Atom> varAtoms;           // varNames'in atomlari (ilk cagrida)
@@ -53,6 +54,10 @@ struct FuncInfo {
     const std::wstring* file = nullptr;   // tanimlandigi betik (Script::name; hata yigini icin)
     Script* script = nullptr;             // tembel govde icin
     std::unique_ptr<LazyBody> lazy;       // dolu ise govde henuz ayristirilmadi
+    std::shared_ptr<void> priv;           // tembel govde icin sinif ozel ad kapsami (js_parser.cpp PrivScope)
+    // Function.prototype.toString icin kaynak metin araligi (sinif dugumunde: tum sinif)
+    std::shared_ptr<const std::wstring> srcText;
+    uint32_t srcBegin = 0, srcEnd = 0;
 };
 
 struct Ast {
@@ -110,6 +115,8 @@ struct SyntaxErr { std::wstring msg; int line; };
 
 // Kaynagi ayristirir; hata durumunda SyntaxErr firlatir.
 void ParseProgram(const std::wstring& src, Script& out);
+void ParseModule(const std::wstring& src, Script& out);            // ust duzey await izinli
+void ParseProgramEx(const std::wstring& src, Script& out, bool module);
 // Tembel fonksiyon govdesini ayristirir (gerekirse); hata: SyntaxErr
 void EnsureParsed(FuncInfo* fi);
 // false: tum govdeler hemen ayristirilir (ayristirici testleri / sozdizimi denetimi icin)
