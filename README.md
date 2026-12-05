@@ -1,341 +1,460 @@
-# merOS Shield — Kendi Motoruyla Web Tarayıcısı
+# merOS Shield — A Web Browser with Its Own Engine
 
-**merOS Shield**, Windows 11 için güvenlik ve hız odaklı bir tarayıcıdır. Kendi çizim motoru (**MerEngine**) ve kendi JavaScript motoru (**merJS**) ile çalışır; Chromium, WebView2, Trident, Gecko, V8 ya da başka hiçbir hazır tarayıcı çalışma zamanı kullanmaz.
+**English** · [Türkçe](README.tr.md)
 
-![Önizleme](docs/onizleme.png)
+**merOS Shield** is a security- and speed-focused browser for Windows 11. It runs on its own rendering engine (**MerEngine**) and its own JavaScript engine (**merJS**). It does not use Chromium, WebView2, Trident, Gecko, V8 or any other ready-made browser runtime.
 
----
-
-## Derleme (Visual Studio 2019)
-
-1. `merOSShield.sln` dosyasını açın.
-2. Araç çubuğundan **Release** ve **x64** seçin.
-3. `merOSShield` projesine sağ tıklayın → **Set as Startup Project**.
-4. **F5** (ya da Build Solution).
-
-**Çıktı:** `bin\x64\Release\merOSShield.exe` (statik CRT, tek dosya).
-Üçüncü taraf kütüphane ya da NuGet paketi yok; MSVC v142 + Windows 10 SDK (10.0.19041.0 veya üstü) yeterli.
-
-**Testler:**
-- `JsTests` — merJS, DOM API'leri, fetch/XHR, TypedArray, Intl ve i18n testleri.
-- `EngineTests` — HTML ayrıştırıcı, CSS (seçiciler, calc/min/max/clamp, @media, grid alanları) ve yerleşim regresyon testleri.
+![Preview](docs/onizleme.png)
 
 ---
 
-## Gerçek tarayıcı deneyimi
+## Building (Visual Studio 2019)
 
-### Arayüz (merOS tasarım dili)
-Masaüstü ve Android sürümü aynı görsel dili paylaşır: kalkan-“m” logosu, mavi-mor vurgu, yuvarlak “hap” öğeler.
-- **Komuta şeridi (üst satır):** solda merOS logosu (uygulama menüsü), geri / ileri / yenile / ana sayfa tek bir kapsülde, ortada adres alanı, sağda JS anahtarı, konsol ve pencere düğmeleri.
-- **Adres alanı:** solda güvenlik simgesi (kilit = HTTPS, uyarı = HTTP, logo = dahili sayfa, belge = yerel dosya), sağda **Kalkan sayacı** — bu sayfada engellenen izleyici/reklam isteği sayısı.
-- **Sekmeler adres satırının altında**, yuvarlak kartlar olarak; sağ uçta tüm sekmelerin listesi. Yer imi çubuğu yok: kısayollar ana sayfada.
-- **Tema** Windows'un uygulama temasını (açık/koyu) izler; değişince anında uygulanır, ana sayfa ve hata sayfaları da birlikte değişir.
-- Sayfada bul ve “sayfa yanıt vermiyor” uyarısı sayfanın üstünde ince, sakin şeritler olarak açılır.
+1. Open `merOSShield.sln`.
+2. Select **Release** and **x64** in the toolbar.
+3. Right-click the `merOSShield` project → **Set as Startup Project**.
+4. Press **F5** (or Build Solution).
 
-### Sekmeler
-- Sekme şeridi: başlık, site simgesi (HTTPS yeşil, YouTube kırmızı, yüklenirken mavi halka), kapatma düğmesi, **+** yeni sekme.
-- Her sekmenin kendi geçmişi, kaydırma konumu ve iptal belirteci vardır; bir sekmeyi kapatmak yalnızca onun indirmelerini durdurur.
-- Arka plandaki sekmeler yüklenmeye devam eder; JS zamanlayıcıları sekme öne gelene kadar bekletilir (pil ve işlemci dostu).
-- **Ctrl + tık** ya da **orta tık**: bağlantıyı arka plan sekmesinde açar (sırayla dizilir). **Ctrl + Shift + tık**: ön planda açar.
-- Sekme şeridinde orta tık sekmeyi kapatır, boş alana çift tık yeni sekme açar, fare tekerleği sekmeler arasında gezer.
+**Output:** `bin\x64\Release\merOSShield.exe` (static CRT, single file).
+No third-party libraries or NuGet packages. MSVC v142 + Windows 10 SDK (10.0.19041.0 or later) is all you need.
 
-### Sayfada bul, seçim, kopyalama
-- **Ctrl + F**: bulma çubuğu; tüm eşleşmeler sarı, geçerli eşleşme turuncu vurgulanır, sayaç (ör. `2/7`). Enter / Shift+Enter / F3 ile ileri-geri. Satırlar ve kelimeler arasında da eşleşir.
-- Fareyle sürükleyerek metin seçimi, çift tıkla kelime seçimi, Shift+tık ile seçimi genişletme, **Ctrl + A** tümünü seç, **Ctrl + C** kopyala.
-- **Sağ tık menüsü**: bağlantıyı yeni/arka plan sekmesinde aç, bağlantı adresini kopyala, kopyala, seçili metni web'de ara, geri/ileri/yenile, sayfa kaynağı, ekran görüntüsü, konsol.
-- **Ctrl + U**: renklendirilmiş, satır numaralı sayfa kaynağı yeni sekmede.
-- Yumuşak (animasyonlu) kaydırma: tekerlek, ok tuşları, PgUp/PgDn, Boşluk, Home/End.
+**Tests:**
+- `JsTests` — merJS, DOM APIs, fetch/XHR, TypedArray, Intl and i18n tests.
+- `EngineTests` — HTML parser, CSS (selectors, calc/min/max/clamp, @media, grid areas) and layout regression tests.
+
+---
+
+## A real browser experience
+
+### Interface (merOS design language)
+The desktop and Android versions share the same visual language: a shield-"m" logo, a blue-purple accent and rounded "pill" elements.
+- **Command bar (top row):** the merOS logo on the left (app menu), back / forward / reload / home in a single capsule, the address field in the middle, and the JS switch, console and window buttons on the right.
+- **Address field:** a security icon on the left (lock = HTTPS, warning = HTTP, logo = internal page, document = local file). On the right is the **Shield counter**: the number of tracker/ad requests blocked on this page.
+- **Tabs sit below the address bar** as rounded cards, with a list of all tabs at the far right. There is no bookmarks bar; shortcuts live on the home page.
+- **Theme** follows the Windows app theme (light/dark) and switches instantly. The home page and error pages switch with it.
+- Find-in-page and the "page not responding" notice open as thin, calm strips above the page.
+
+### Tabs
+- Tab strip: title, site icon (green for HTTPS, red for YouTube, a blue ring while loading), close button and **+** for a new tab.
+- Each tab has its own history, scroll position and cancellation token. Closing a tab only stops that tab's downloads.
+- Background tabs keep loading. JS timers are paused until the tab comes to the front (easy on battery and CPU).
+- **Ctrl + click** or **middle click** opens a link in a background tab (tabs are lined up in order). **Ctrl + Shift + click** opens it in the foreground.
+- In the tab strip, middle click closes a tab, double-clicking empty space opens a new tab, and the mouse wheel moves between tabs.
+
+### Find in page, selection, copy
+- **Ctrl + F** opens the find bar. All matches are highlighted in yellow and the current match in orange, with a counter (e.g. `2/7`). Enter / Shift+Enter / F3 move forward and back. Matches can span lines and words.
+- Drag to select text, double-click to select a word, Shift+click to extend the selection, **Ctrl + A** to select all, **Ctrl + C** to copy.
+- **Right-click menu:** open link in a new/background tab, copy link address, copy, search the web for the selected text, back/forward/reload, page source, screenshot, console.
+- **Ctrl + U** opens the colorized, line-numbered page source in a new tab.
+- Smooth (animated) scrolling for the wheel, arrow keys, PgUp/PgDn, Space and Home/End.
 
 ### YouTube
-YouTube'un masaüstü sitesi onlarca megabayt JavaScript (Polymer, Custom Elements, Shadow DOM, MSE) ister. merOS Shield bunun yerine sayfanın sunucudan gelen verisini (`ytInitialData` / `ytInitialPlayerResponse`) okur ve kendi motoruyla **hafif, reklamsız, izleyicisiz** bir YouTube görünümü çizer:
-- Görünüm seçimi `about:youtube` sayfasından: **hafif merOS görünümü** (aşağıda) ya da YouTube'un kendi arayüzü (sitenin kendi JavaScript'i, deneysel).
-- **Hibrit oynatıcı (v6.4):** YouTube'un kendi arayüzünde de video, motorun yerel oynatıcısıyla (aşağıdaki `meros-yt:` akışı) oynar. YouTube'un kendi oynatıcı betiği yeni akış/koruma protokolleri yüzünden merJS'te "Bir hata oluştu" verdiğinden, izleme sayfasında `#movie_player` alanının üzerine yerel oynatıcı yerleştirilir (oynat/duraklat, zaman, arama çubuğu, ses, kalite; `&t=` başlangıç zamanı). YouTube'un kendi videosu susturulup durdurulur; sayfa içi gezinmede (SPA) video değişince oynatıcı da değişir.
-- Ana sayfa, arama, kanal, oynatma listesi ve video sayfası (açıklama, kanal, izlenme, önerilen videolar).
-- Çerez izin penceresi otomatik reddedilir (`SOCS`), oturum ya da izleyici çerezi gönderilmez.
-- **Video sayfa içinde, motorun kendi oynatıcısıyla oynar** (`src/media/yt_stream.*`): YouTube'un 10 MB'lık oynatıcı betiği çalıştırılmaz.
-  1. InnerTube `player` isteği **visionOS istemcisi** kimliğiyle yapılır (NewPipe'ın Ekim 2026'daki yöntemi). Bu istemci doğrudan oynatma adresleri verir: imza çözme, `n` parametresi çözme ya da PO token gerekmez — merOS hiçbir şifreleme/koruma çözmez.
-  2. H.264 (`avc1`) video + AAC (`mp4a.40.2`) ses DASH biçimleri seçilir (varsayılan en fazla 720p; kontrol çubuğundaki düğmeyle 360/480/720/1080).
-  3. `sidx` dizininden bölümler bulunur; `range=` istekleriyle oynatma noktasının ~60 sn önü tamponlanır, 30 sn gerisi bellekten atılır. Arama (ilerleme çubuğuna tıklama) o noktanın bölümünden indirmeye başlar.
-  4. Örnekler motorun MSE iz arabelleklerine girer ve Media Foundation ile çözülür (sistem kodlayıcıları, ek kütüphane yok).
-- Kontroller: oynat/duraklat (videoya ya da düğmeye tıkla), zaman, tamponlu/oynatılan çubuk, sessiz, kalite. Oynatılamayan videolarda (yaş sınırı, canlı yayın, yalnızca VP9) neden yazılır ve “Sistem tarayıcısında aç” bağlantısı çıkar.
-- `meros-yt:` kaynağı yalnızca merOS YouTube sayfalarında kabul edilir; başka siteler bu yolu kullanamaz.
+YouTube's desktop site needs dozens of megabytes of JavaScript (Polymer, Custom Elements, Shadow DOM, MSE). Instead, merOS Shield reads the data the page gets from the server (`ytInitialData` / `ytInitialPlayerResponse`) and draws a **lightweight, ad-free, tracker-free** YouTube view with its own engine:
+- Choose the view on the `about:youtube` page: the **lightweight merOS view** (below) or YouTube's own interface (the site's own JavaScript, experimental).
+- **Hybrid player (v6.4):** video also plays in the engine's native player (the `meros-yt:` stream below) inside YouTube's own interface. YouTube's own player script shows "An error occurred" in merJS because of newer streaming/protection protocols. So on the watch page, the native player is placed over the `#movie_player` area, with play/pause, time, seek bar, volume and quality, and it honors the `&t=` start time. YouTube's own video is muted and stopped. When the video changes during in-page (SPA) navigation, the player changes too.
+- Home, search, channel, playlist and video pages (description, channel, view count, recommended videos).
+- The cookie consent dialog is rejected automatically (`SOCS`). No session or tracking cookies are sent.
+- **Video plays inside the page with the engine's own player** (`src/media/yt_stream.*`). YouTube's 10 MB player script is not run.
+  1. The InnerTube `player` request is made with the **visionOS client** identity (NewPipe's method as of October 2026). This client returns direct playback URLs. No signature deciphering, `n`-parameter deciphering or PO token is needed, and merOS does not break any encryption or protection.
+  2. H.264 (`avc1`) video and AAC (`mp4a.40.2`) audio DASH formats are selected. The default is up to 720p, and the control bar button switches between 360/480/720/1080.
+  3. Segments are located from the `sidx` index. About 60 s ahead of the playback position is buffered with `range=` requests, and anything more than 30 s behind is dropped from memory. Seeking (clicking the progress bar) starts downloading from that position's segment.
+  4. Samples go into the engine's MSE track buffers and are decoded with Media Foundation (system codecs, no extra libraries).
+- Controls: play/pause (click the video or the button), time, buffered/played bar, mute and quality. For videos that cannot be played (age-restricted, live, VP9-only), the reason is shown along with an "Open in system browser" link.
+- The `meros-yt:` source is only accepted on merOS YouTube pages; other sites cannot use it.
 
-> Not: Bu, NewPipe/FreeTube gibi üçüncü taraf YouTube istemcilerinin yöntemidir. YouTube'un kullanım koşulları resmî oynatıcı dışındaki erişimi hoş görmez ve YouTube iç API'sini sık sık değiştirir; böyle bir değişiklikte yalnızca `yt_stream.cpp`'deki istemci bilgileri güncellenir. İndirme özelliği yoktur, video yalnızca izlenir.
-- Testler: `yt_stream_test tests/yt` (gerçek bir visionOS yanıtı, sidx, sahte ağ ile tamponlama/arama/bellek), `tests/manual/yt_probe.py` (gerçek YouTube'a aynı isteklerle deneme).
+> Note: This is the method used by third-party YouTube clients such as NewPipe and FreeTube. YouTube's terms of service do not welcome access outside the official player, and YouTube changes its internal API often. When it does, only the client details in `yt_stream.cpp` need updating. There is no download feature; videos can only be watched.
+- Tests: `yt_stream_test tests/yt` (a real visionOS response, sidx, buffering/seeking/memory over a fake network) and `tests/manual/yt_probe.py` (a trial against real YouTube with the same requests).
 
 ---
 
-## Kısayollar ve komut satırı
+## Shortcuts and command line
 
-| Kısayol | İşlem |
+| Shortcut | Action |
 |---|---|
-| **Ctrl + T** / **Ctrl + W** | Yeni sekme / sekmeyi kapat |
-| **Ctrl + Shift + T** | Kapatılan sekmeyi geri aç |
-| **Ctrl + Tab** / **Ctrl + Shift + Tab** / **Ctrl + PgDn/PgUp** | Sonraki / önceki sekme |
-| **Ctrl + 1…8** / **Ctrl + 9** | N. sekme / son sekme |
-| **Ctrl + F** / **F3** | Sayfada bul / sonraki eşleşme |
-| **Ctrl + A** / **Ctrl + C** | Tümünü seç / kopyala |
-| **Ctrl + U** | Sayfa kaynağı |
-| **Ctrl + L** / **F6** / **Alt + D** | Adres çubuğu |
-| **F5** / **Ctrl + R** | Yenile |
-| **F12** / **Ctrl + Shift + J** | Geliştirici konsolu |
-| **Ctrl + Shift + S** | Tam sayfa ekran görüntüsü (Resimler klasörüne PNG) |
-| **Ctrl + Shift + D** | Sayfa dökümü (HTML, CSS, konsol, görüntü → Belgeler\merOS-Dokum-…) |
-| **Alt + ← / →**, Geri tuşu | Geri / ileri |
-| **Alt + Home** | Ana sayfa |
-| **Ctrl + artı / eksi / 0**, Ctrl + tekerlek | Yakınlaştır / uzaklaştır / sıfırla |
+| **Ctrl + T** / **Ctrl + W** | New tab / close tab |
+| **Ctrl + Shift + T** | Reopen closed tab |
+| **Ctrl + Tab** / **Ctrl + Shift + Tab** / **Ctrl + PgDn/PgUp** | Next / previous tab |
+| **Ctrl + 1…8** / **Ctrl + 9** | Nth tab / last tab |
+| **Ctrl + F** / **F3** | Find in page / next match |
+| **Ctrl + A** / **Ctrl + C** | Select all / copy |
+| **Ctrl + U** | Page source |
+| **Ctrl + L** / **F6** / **Alt + D** | Address bar |
+| **F5** / **Ctrl + R** | Reload |
+| **F12** / **Ctrl + Shift + J** | Developer console |
+| **Ctrl + Shift + S** | Full-page screenshot (PNG to the Pictures folder) |
+| **Ctrl + Shift + D** | Page dump (HTML, CSS, console, screenshot → Documents\merOS-Dokum-…) |
+| **Alt + ← / →**, Backspace | Back / forward |
+| **Alt + Home** | Home page |
+| **Ctrl + plus / minus / 0**, Ctrl + wheel | Zoom in / zoom out / reset |
 
-**Komut satırı:**
+**Command line:**
 ```cmd
-merOSShield.exe [--window 1400x900] [--newtab <adres>]... [--snapshot cikti.png] [adres veya dosya]
+merOSShield.exe [--window 1400x900] [--newtab <url>]... [--snapshot output.png] [url or file]
 ```
-`--snapshot` sayfayı yükler, tam sayfa PNG kaydeder ve kapanır (test/otomasyon). `--newtab` ek sekmeler açar.
+`--snapshot` loads the page, saves a full-page PNG and exits (for testing/automation). `--newtab` opens extra tabs.
 
 ---
 
-## Mimari
+## Architecture
 
 ```
-Adres ──► [Ağ] WinHTTP + SChannel (HTTP/2, gzip, TLS 1.2/1.3) ──► arka plan iş parçacığı (sekme belirteciyle iptal)
+URL ──► [Network] WinHTTP + SChannel (HTTP/2, gzip, TLS 1.2/1.3) ──► background thread (cancelled via tab token)
             │
             ▼
-         [HTML ayrıştırıcı] ──► DOM
-            │      ├─ CSS (@import dahil) ┐ paralel indirme, izleyiciler engellenir
-            │      └─ Betikler             ┘
+         [HTML parser] ──► DOM
+            │      ├─ CSS (including @import) ┐ parallel downloads, trackers blocked
+            │      └─ Scripts                 ┘
             ▼
-         [merJS] belge sırasıyla klasik betikler + ES modülleri
+         [merJS] classic scripts in document order + ES modules
             ▼
-         [Stil] kaskad, kalıtım, var(), calc/min/max/clamp, @media (gerçek görünür alan), @supports, @container
+         [Style] cascade, inheritance, var(), calc/min/max/clamp, @media (real viewport), @supports, @container
             ▼
-         [Yerleşim] blok, satır içi, float, mutlak/sabit konum, z-index, liste, tablo, flex, grid (alanlar, auto-fill)
+         [Layout] block, inline, float, absolute/fixed positioning, z-index, lists, tables, flex, grid (areas, auto-fill)
             ▼
-         [Çizim] Direct2D + DirectWrite, WIC resimleri, kendi SVG çiziciği, maske (renkli simge) desteği
+         [Paint] Direct2D + DirectWrite, WIC images, own SVG renderer, mask (colored icon) support
 ```
 
-| Dosya | Görev |
+| File | Role |
 |---|---|
-| `src/html.cpp`, `dom.*` | HTML ayrıştırıcı, DOM |
-| `src/css.*`, `style.*` | CSS ayrıştırma, seçiciler (:is/:where/:has/:nth-*), kaskad |
-| `src/layout.*` | Platformdan bağımsız yerleşim motoru |
-| `src/svg.*` | Kendi SVG ayrıştırıcı ve çiziciği |
-| `src/view.*` | Direct2D çizim, yumuşak kaydırma, seçim, sayfada bul, tıklama |
-| `src/images.*` | WIC resim çözme ve önbellek |
-| `src/net.*`, `blocklist.*` | WinHTTP istemcisi, file://, reklam/izleyici engelleyici |
-| `src/json.*`, `youtube.*` | Sınırlı JSON ayrıştırıcı ve merOS YouTube görünümü |
-| `src/js/` | **merJS**: ayrıştırıcı, yorumlayıcı, coroutine makinesi (async/await, üreteçler), merRx regex motoru (`js_regex.h`), Proxy/Reflect, çöp toplayıcı, DOM bağları, fetch/XHR, Intl |
-| `src/i18n.*` | Türkçe / İngilizce arayüz |
-| `src/main.cpp` | Pencere, sekmeler, sekme iş parçacıkları (olay döngüsü, donma bekçisi), gezinme, formlar, güvenlik politikaları |
+| `src/html.cpp`, `dom.*` | HTML parser, DOM |
+| `src/css.*`, `style.*` | CSS parsing, selectors (:is/:where/:has/:nth-*), cascade |
+| `src/layout.*` | Platform-independent layout engine |
+| `src/svg.*` | Own SVG parser and renderer |
+| `src/view.*` | Direct2D painting, smooth scrolling, selection, find in page, hit testing |
+| `src/images.*` | WIC image decoding and cache |
+| `src/net.*`, `blocklist.*` | WinHTTP client, file://, ad/tracker blocker |
+| `src/updater.*`, `version.h` | Auto-update from GitHub Releases |
+| `src/json.*`, `youtube.*` | Minimal JSON parser and the merOS YouTube view |
+| `src/js/` | **merJS**: parser, interpreter, coroutine machine (async/await, generators), merRx regex engine (`js_regex.h`), Proxy/Reflect, garbage collector, DOM bindings, fetch/XHR, Intl |
+| `src/i18n.*` | Turkish / English UI |
+| `src/main.cpp` | Window, tabs, tab threads (event loop, hang watchdog), navigation, forms, security policies |
 
-### Sekme yalıtımı: donan sekme tarayıcıyı dondurmaz
+### Tab isolation: a frozen tab does not freeze the browser
 
-Her sekmenin sayfası **kendi iş parçacığında** yaşar: DOM, stil hesabı, merJS ve yerleşim yalnızca orada çalışır. Arayüz iş parçacığı (pencere, sekme şeridi, adres çubuğu, çizim, kaydırma) hiçbir zaman bir sekmeyi beklemez:
+Each tab's page lives on **its own thread**. DOM, style computation, merJS and layout run only there. The UI thread (window, tab strip, address bar, painting, scrolling) never waits on a tab:
 
-- **Yerleşim yayımlama:** sekme her yerleşimi değişmez bir kopya (`shared_ptr<const PageLayout>`) olarak yayımlar; arayüz son kopyayı çizer. Sekme meşgulken bile kaydırma, seçim, sayfada bul, sekme değiştirme ve kapatma anında çalışır.
-- **Görev kuyrukları:** tıklama, yazma, tuşlar, ağ/resim/CSS/betik sonuçları sekmenin kuyruğuna girer; sekmeden arayüze giden istekler (başlık, adres, gezinme, odak, konsol) ayrı bir arayüz kuyruğundan geçer. Paylaşılan tek yapılar kısa kilitlerle korunur (resim deposu, metin ölçer) ve kilit asla betik çalışırken tutulmaz.
-- **Video** kareleri doğrudan paylaşılan resim deposuna yazılır; sayfanın betiği meşgulken de video akmaya devam eder.
-- **Donma bekçisi:** bir görev 5 saniyeden uzun sürerse ya da kullanıcının tıklaması/tuşu 5 saniyedir işlenmediyse sekme başlığında *(Yanıt vermiyor)* yazar ve sayfanın üstünde **“Bu sayfa yanıt vermiyor — Bekle / Sayfayı durdur”** çubuğu çıkar. Yüklenirken donan sayfalar (ör. satır içi sonsuz döngü) için de çalışır.
-- **Sayfayı durdur:** merJS her 4096 adımda sekmenin kesme bayrağını okur; çalışan betik güvenle kesilir (iş parçacığı öldürülmez), sayfa görünür ve kaydırılabilir kalır, bağlantılar ve formlar betiksiz çalışır. Sekmeyi kapatmak ya da başka adrese gitmek de donmuş betiği keser.
-- **Bellek koruması:** tek bir betik görevi süreç belleğini fiziksel belleğin yarısının (en fazla 4 GB) üstüne çıkarırsa betik durdurulur; diğer sekmeler ve bilgisayar etkilenmez.
-- Sekmeler artık arayüzü kilitlemediği için betik başına adım bütçesi 60 milyondan 1,5 milyara çıkarıldı (ağır sitelerin ilk yükleme betikleri yarıda kesilmez); asıl karar kullanıcının (“Sayfayı durdur”).
-- Arka plandaki sekmelerin zamanlayıcıları eskisi gibi durur; ön plana gelince sürer.
+- **Layout publishing:** the tab publishes every layout as an immutable copy (`shared_ptr<const PageLayout>`) and the UI paints the latest one. Scrolling, selection, find in page, switching tabs and closing tabs work instantly even while the tab is busy.
+- **Task queues:** clicks, typing, keys, and network/image/CSS/script results go into the tab's queue. Requests from the tab to the UI (title, URL, navigation, focus, console) go through a separate UI queue. The only shared structures (image store, text measurer) are protected by short locks, and a lock is never held while a script runs.
+- **Video** frames are written directly to the shared image store, so video keeps playing even while the page's script is busy.
+- **Hang watchdog:** if a task runs longer than 5 seconds, or a user click/key has not been handled for 5 seconds, the tab title shows *(Not responding)* and a **"This page is not responding — Wait / Stop page"** bar appears above the page. It also works for pages that hang while loading (e.g. an inline infinite loop).
+- **Stop page:** merJS checks the tab's interrupt flag every 4096 steps. A running script is interrupted safely (the thread is not killed). The page stays visible and scrollable, and links and forms work without scripts. Closing the tab or navigating elsewhere also interrupts a hung script.
+- **Memory guard:** if a single script task pushes process memory above half of physical memory (at most 4 GB), the script is stopped. Other tabs and the computer are not affected.
+- Since tabs no longer lock the UI, the per-script step budget was raised from 60 million to 1.5 billion, so heavy sites' initial scripts are not cut off halfway. The real decision is the user's ("Stop page").
+- Background tabs' timers still pause as before and resume when the tab comes to the front.
 
-### merJS: async/await ve üreteçler
+### merJS: async/await and generators
 
-`async` fonksiyonlar, üreteçler (`function*`) ve async üreteçler (`async function*`) gerçekten **askıya alınıp sürdürülür**:
+`async` functions, generators (`function*`) and async generators (`async function*`) are truly **suspended and resumed**:
 
-- `await`, zamanlayıcı, `fetch` ya da ağ bekleyen Promise'lerde de çalışır; fonksiyon bekler, sayfa donmaz, diğer işler sürer.
-- Mikro görev sırası V8 ile aynıdır (400 rastgele programda Node.js çıktısıyla birebir karşılaştırıldı).
-- Üreteçler tembeldir: `while (true) yield i++` gibi sonsuz üreteçler, `next(v)`, `throw()`, `return()` (finally blokları çalışır), `yield*`.
-- `for await (... of ...)`, async üreteç istek kuyruğu, `Symbol.asyncIterator`.
+- `await` also works on Promises waiting for timers, `fetch` or the network. The function waits, the page does not freeze, and other work continues.
+- Microtask order matches V8 (compared one-to-one with Node.js output across 400 random programs).
+- Generators are lazy: infinite generators like `while (true) yield i++`, `next(v)`, `throw()`, `return()` (finally blocks run), and `yield*`.
+- `for await (... of ...)`, the async generator request queue and `Symbol.asyncIterator`.
 
-**Nasıl çalışır:** async/üreteç gövdesi, C++ yığını yerine GC'nin izlediği açık bir çerçeve yığınında (`Coro::frames`, `src/js/js_interp.cpp` → *Coroutine makinesi*) yürütülür. `await`/`yield` noktasında tüm durum (ara değerler dahil) bu çerçevelerde kalır. Ayrıştırıcı her düğüme `sus` bayrağı koyar; alt ağacında `await`/`yield` olmayan kod eski hızlı özyinelemeli yoldan çalışır, yani normal kod yavaşlamaz.
+**How it works:** async/generator bodies run on an explicit frame stack traced by the GC (`Coro::frames`, `src/js/js_interp.cpp` → *Coroutine machine*) instead of the C++ stack. At an `await`/`yield` point all state (including intermediate values) stays in these frames. The parser puts a `sus` flag on every node, so code with no `await`/`yield` in its subtree takes the old fast recursive path. Normal code does not get slower.
 
-JS testleri: `tests/js/core.js`, `tests/js/async.js` (`tests/js_runner.cpp` ile çalıştırılır; zamanlayıcıları da bitirir).
+JS tests: `tests/js/core.js`, `tests/js/async.js` (run with `tests/js_runner.cpp`, which also drains timers).
 
 ### Web Components: Custom Elements + Shadow DOM
 
-Gerçek **Lit 3** bileşenleri (reaktif özellikler, `html` şablonları, `repeat`/`classMap`/`styleMap`/`ref`, olay bağlama, iç içe bileşenler, slotlar) merJS'te tarayıcıdaki gibi çalışır (`tests/js/lit/`).
+Real **Lit 3** components work in merJS just like in a browser: reactive properties, `html` templates, `repeat`/`classMap`/`styleMap`/`ref`, event binding, nested components and slots (`tests/js/lit/`).
 
-- **Custom Elements:** `customElements.define/get/getName/whenDefined/upgrade`, `class X extends HTMLElement`, belgede zaten bulunan öğelerin yükseltilmesi, `connectedCallback`, `disconnectedCallback`, `attributeChangedCallback` + `observedAttributes` (spesifikasyondaki sırayla), `document.createElement` / `new X()` / `innerHTML` / `cloneNode` ile oluşturma.
-- **Shadow DOM:** `attachShadow({mode: 'open' | 'closed'})`, `shadowRoot`, `ShadowRoot.host/mode/getElementById`, `getRootNode({composed})`, adlandırılmış ve varsayılan `<slot>`, yedek içerik, `assignedNodes/assignedElements/assignedSlot`, `slotchange`, bildirimsel shadow DOM (`<template shadowrootmode="open">`).
-- **Olaylar:** kullanıcı olayları ve `composed: true` olaylar shadow sınırını geçer, dışarıdaki dinleyiciler hedefi host olarak görür (retargeting), `composedPath()`.
-- **CSS:** shadow ağacındaki `<style>` yalnızca o ağaca uygulanır, belge stilleri içeri sızmaz; `:host`, `:host(...)`, `:host-context(...)`, `::slotted(...)`, `:defined`; kalıtım çizim (flat) ağacından geçer (host → shadow, slot → atanmış öğe).
-- **Yardımcılar:** gerçek yorum düğümleri (`<!-- -->`, `<?...>`), `document.createTreeWalker/createNodeIterator`, `NodeFilter`, `importNode/adoptNode`, `template.content`, `CSSStyleSheet` (oluşturulabilir; `adoptedStyleSheets` bilerek yok, kütüphaneler `<style>` yoluna geçer).
-- Etiketli şablonlar spesifikasyona uygun olarak her çağrı noktasında aynı dondurulmuş dizgi dizisini verir (lit-html şablon önbelleği buna dayanır).
+- **Custom Elements:**
+  - `customElements.define/get/getName/whenDefined/upgrade` and `class X extends HTMLElement`.
+  - Upgrading elements already in the document.
+  - `connectedCallback`, `disconnectedCallback`, and `attributeChangedCallback` + `observedAttributes`, in spec order.
+  - Creation via `document.createElement`, `new X()`, `innerHTML` or `cloneNode`.
+- **Shadow DOM:**
+  - `attachShadow({mode: 'open' | 'closed'})`, `shadowRoot`, `ShadowRoot.host/mode/getElementById` and `getRootNode({composed})`.
+  - Named and default `<slot>`, fallback content, `assignedNodes/assignedElements/assignedSlot` and `slotchange`.
+  - Declarative shadow DOM (`<template shadowrootmode="open">`).
+- **Events:** user events and `composed: true` events cross the shadow boundary. Outside listeners see the host as the target (retargeting). `composedPath()` is supported.
+- **CSS:**
+  - A `<style>` in a shadow tree applies only to that tree, and document styles do not leak in.
+  - `:host`, `:host(...)`, `:host-context(...)`, `::slotted(...)` and `:defined`.
+  - Inheritance follows the flat tree (host → shadow, slot → assigned element).
+- **Helpers:**
+  - Real comment nodes (`<!-- -->`, `<?...>`).
+  - `document.createTreeWalker/createNodeIterator`, `NodeFilter`, `importNode/adoptNode` and `template.content`.
+  - Constructable `CSSStyleSheet`. `adoptedStyleSheets` is intentionally absent; libraries fall back to `<style>`.
+- Tagged templates return the same frozen strings array for each call site, as the spec requires (the lit-html template cache relies on this).
 
-### YouTube yığını ve uyumluluk
+### YouTube stack and compatibility
 
-YouTube'un masaüstü sitesinin kullandığı yığın merJS'te Chrome ile aynı sonucu verir (`tests/js/polymer/`): **web-animations** polyfill'i, **ShadyDOM/ShadyCSS** (`webcomponents-sd.js`, `ShadyDOM.force` ile) ve üzerinde **Polymer 3** (`dom-repeat`, `dom-if`, veri bağlama, olaylar).
+The stack used by YouTube's desktop site produces the same results in merJS as in Chrome (`tests/js/polymer/`): the **web-animations** polyfill, **ShadyDOM/ShadyCSS** (`webcomponents-sd.js`, with `ShadyDOM.force`) and **Polymer 3** on top (`dom-repeat`, `dom-if`, data binding, events).
 
-- **MutationObserver** gerçek: `childList`, `attributes` (+ `attributeFilter`, `attributeOldValue`), `characterData`, `subtree`, `takeRecords`, `disconnect`; kayıtlar mikro görevde teslim edilir (Polymer ve birçok çatı zamanlayıcısını buna kurar).
-- `<template>` içeriği ayrı, **etkisiz bir belgeye** aittir (orada oluşturulan özel öğeler yükseltilmez), `cloneNode` şablon içeriğini de kopyalar, `importNode` özel öğeleri yükseltir.
-- Ek DOM: `compareDocumentPosition`, `normalize`, `splitText` ve diğer CharacterData yöntemleri, `*NS` öznitelik yöntemleri, `replaceChildren`, `insertAdjacentText`, `Range` (+ `createContextualFragment`), `Selection`, `document.fonts`, `CSS.escape/supports`, `Window`, `Comment`/`Text`/`DocumentFragment` kurucuları, `<canvas>` 2D bağlamı (çizim yok; renk ayrıştırma ve özellik algılama için).
-- **Ayrıştırıcı:** 19.000'den fazla gerçek betikte (Closure ile derlenmiş Google kodu dahil) V8'in kabul ettiği her şeyi kabul eder (`tests/parse_check.cpp`). Düzeltilenler: şablon `${…}` içindeki düzenli ifadeler, `if (…)`/`for (…)` başlığından sonra gelen düzenli ifade, daha derin iç içe ifadeler.
-- **Düzenli ifadeler (Annex B):** niceleyici olmayan `{` `}`, sınıf içinde `[`, sınıf dışında tek başına `]`, `[\w-\d]` gibi sınıf kaçışı yanındaki `-`. MSVC'nin `std::regex`'i MinGW'ninkinden katıdır; bu yüzden tüm noktalama kaçışları (`\-`, `\/`, `\:` …) ve tek başına ayraçlar `\uXXXX` biçimine çevrilir, `\w \d \s` da JS'in tanımladığı açık kümelere genişletilir (yerel ayardan bağımsız). YouTube'daki 600 düzenli ifade V8 ile aynı sonucu verir.
-- Hatalar betik adı ve satır taşır; konsolda ve `error.stack`'te gerçek çağrı yığını görünür (`at fonksiyon (betik:satır)`). JS çağrı derinliği sınırı 180'den 10.000'e çıkarıldı (V8 ~11.000); asıl koruma bayt tabanlı yığın denetimidir.
-- `IntersectionObserver` kayıtları `intersectionRect`/`rootBounds`/`time` taşır; `ResizeObserver` gözlem başlayınca ilk boyutu (`contentRect`, `contentBoxSize`, `borderBoxSize`) bir kez bildirir.
-- **YouTube'un 11 MB'lık ana uygulaması** (`kevlar_base`, 43.527 satır) merJS'te baştan sona çalışır. Betik indirme sınırı 6 MB'tan 48 MB'a çıkarıldı; sınırı aşan betik yarım çalıştırılmaz, konsola açık hata yazılır.
-- **BigInt:** `123n`, `0xFFn`, tüm aritmetik/bit işleçleri, karşılaştırmalar, `BigInt()`, `asIntN/asUintN`, `toString(taban)`, `BigInt64Array`/`BigUint64Array`, `DataView.get/setBigInt64`; karıştırma `TypeError`, sıfıra bölme `RangeError` (YouTube oynatıcısı `base.js` ister). 3.560 durumda V8 ile aynı sonuç.
-- Dizi boşlukları (`Array(3)`, `[1,,2]`, `delete a[i]`), `u` kipinde astral karakter sınıfları, `AbortSignal` (`abort/timeout/any`), `DOMException`, `MessageChannel`, `window.postMessage`, `BroadcastChannel`, kurulabilir `EventTarget` — V8 ile aynı sonuçlar.
+- **MutationObserver** is real: `childList`, `attributes` (+ `attributeFilter`, `attributeOldValue`), `characterData`, `subtree`, `takeRecords` and `disconnect`. Records are delivered in a microtask (Polymer and many frameworks build their schedulers on this).
+- `<template>` content belongs to a separate, **inert document**, so custom elements created there are not upgraded. `cloneNode` also copies template content, and `importNode` upgrades custom elements.
+- Additional DOM:
+  - Node and attribute methods: `compareDocumentPosition`, `normalize`, `splitText` and the other CharacterData methods, the `*NS` attribute methods, `replaceChildren`, `insertAdjacentText`.
+  - Ranges and selection: `Range` (+ `createContextualFragment`), `Selection`.
+  - Other APIs: `document.fonts`, `CSS.escape/supports`, `Window`, and the `Comment`/`Text`/`DocumentFragment` constructors.
+  - A `<canvas>` 2D context. It does not draw; it exists for color parsing and feature detection.
+- **Parser:** accepts everything V8 accepts across more than 19,000 real scripts, including Closure-compiled Google code (`tests/parse_check.cpp`). Fixed cases: regular expressions inside template `${…}`, a regular expression after an `if (…)`/`for (…)` header, and deeper nested expressions.
+- **Regular expressions (Annex B):**
+  - Supported Annex B syntax: non-quantifier `{` `}`, `[` inside a class, a lone `]` outside a class, and `-` next to a class escape such as `[\w-\d]`.
+  - MSVC's `std::regex` is stricter than MinGW's. For it, all punctuation escapes (`\-`, `\/`, `\:` …) and lone brackets are converted to `\uXXXX`.
+  - `\w \d \s` are expanded to the explicit sets JS defines, independent of locale.
+  - YouTube's 600 regular expressions give the same results as V8.
+- Errors carry the script name and line. The console and `error.stack` show the real call stack (`at function (script:line)`). The JS call-depth limit was raised from 180 to 10,000 (V8 is about 11,000); the real protection is a byte-based stack check.
+- `IntersectionObserver` records carry `intersectionRect`/`rootBounds`/`time`. `ResizeObserver` reports the initial size (`contentRect`, `contentBoxSize`, `borderBoxSize`) once when observation starts.
+- **YouTube's 11 MB main application** (`kevlar_base`, 43,527 lines) runs from start to finish in merJS. The script download limit was raised from 6 MB to 48 MB. A script over the limit is not run halfway; a clear error is written to the console instead.
+- **BigInt:**
+  - Supported: `123n`, `0xFFn`, all arithmetic and bitwise operators, comparisons, `BigInt()`, `asIntN/asUintN` and `toString(radix)`.
+  - Typed data: `BigInt64Array`/`BigUint64Array` and `DataView.get/setBigInt64`.
+  - Mixing BigInt and Number throws `TypeError`, and division by zero throws `RangeError`.
+  - YouTube's player `base.js` needs it. Results match V8 in 3,560 cases.
+- These features also give the same results as V8:
+  - Array holes (`Array(3)`, `[1,,2]`, `delete a[i]`) and astral character classes in `u` mode.
+  - `AbortSignal` (`abort/timeout/any`) and `DOMException`.
+  - Messaging: `MessageChannel`, `window.postMessage`, `BroadcastChannel` and a constructible `EventTarget`.
 
-### Video oynatma (MSE + Media Foundation)
+### Video playback (MSE + Media Foundation)
 
-`<video>`/`<audio>` gerçekten oynatılır (`src/media/`, `src/js/js_media.cpp`):
+`<video>`/`<audio>` really play (`src/media/`, `src/js/js_media.cpp`):
 
-- **Ayrıştırıcı** (`src/media/mp4.cpp`): parçalı MP4 (fMP4: `moov`/`moof`/`mdat`, `tfhd`/`tfdt`/`trun`, `trex`, `elst`) ve parçasız MP4 (`stts`/`ctts`/`stsz`/`stsc`/`stco`/`co64`/`stss`). Kutular parça parça eklenebilir (MSE). Platformdan bağımsızdır; ffprobe ile örnek örnek karşılaştırılarak doğrulandı (pts, boyut, anahtar kare).
-- **Kod çözme**: Windows'un yerleşik H.264 ve AAC MFT'leri (ek kütüphane yok). Kareler NV12 → BGRA (BT.601/BT.709) çevrilir. Ses `waveOut` ile çalınır.
-- **Eşleme**: ses varsa saat ses aygıtının çalınan örnek sayısıdır; yoksa sistem saati. Geç kalan kareler atlanır (`getVideoPlaybackQuality().droppedVideoFrames`), veri bitince oynatma bekler (`waiting`).
-- **MediaSource / SourceBuffer**: `addSourceBuffer`, `appendBuffer` (gerçek tamponlama, örtüşen bölümün yerine geçme), `remove`, `abort`, `changeType`, `timestampOffset`, `appendWindowStart/End`, `mode = "sequence"`, `endOfStream`, `duration`, `setLiveSeekableRange`, `QuotaExceededError`. `buffered` gerçek `TimeRanges` döndürür.
-- **HTMLMediaElement**: `play()` (Promise), `pause`, `currentTime` ile arama (`seeking`/`seeked`), `readyState`/`networkState`, `loadedmetadata`/`loadeddata`/`canplay`/`canplaythrough`/`playing`/`waiting`/`timeupdate`/`ended`/`progress`/`resize`, `loop`, `autoplay`, `muted`/`volume`, `playbackRate` (1 dışında ses kapatılır), `buffered`/`seekable`/`played`, `videoWidth/Height`, `getVideoPlaybackQuality`, `requestVideoFrameCallback`, `canPlayType`. Parçasız MP4 (`src="video.mp4"` ya da Blob URL) da oynar.
-- **Desteklenen biçimler**: `video/mp4` + `avc1`/`avc3` (H.264), `audio/mp4` + `mp4a.40.2/5/29` (AAC). VP9, AV1, Opus, WebM ve DRM'li (EME) içerik **desteklenmez**; `MediaSource.isTypeSupported` bunlar için `false` döner, böylece YouTube H.264/AAC akışlarını seçer.
-- **Çizim**: `<video>` yer kaplayan bir öğedir (varsayılan 300×150), kare siyah zemin üzerinde en-boy oranı korunarak sığdırılır. Kareler arayüze tek mesajla gelir (arayüz yavaşsa ara kareler atlanır) ve yalnızca videonun alanı yeniden çizilir. `controls` varsa tıklamak oynatır/duraklatır.
-- **Streams**: `ReadableStream` (okuyucu, `tee`, `pipeTo`, `pipeThrough`, `for await`), `WritableStream`, `TransformStream`, `TextDecoderStream`/`TextEncoderStream`, `Response.body`; çıktılar Node/V8'in yerel akışlarıyla aynı. `TextDecoder.decode(..., {stream: true})` bölünmüş UTF-8 dizilerini doğru birleştirir.
-- **Testler**: `js_runner --dom tests/js/media.js` (gerçek kod çözme, arama, sona kadar oynatma, ilerlemeli MP4), `js_runner --dom tests/js/streams.js`, `JsTests` (Blob URL ile oynatma, kare sayısı).
+- **Parser** (`src/media/mp4.cpp`):
+  - Fragmented MP4 (fMP4: `moov`/`moof`/`mdat`, `tfhd`/`tfdt`/`trun`, `trex`, `elst`).
+  - Non-fragmented MP4 (`stts`/`ctts`/`stsz`/`stsc`/`stco`/`co64`/`stss`).
+  - Boxes can be appended piece by piece (MSE), and the parser is platform-independent.
+  - Verified sample by sample against ffprobe (pts, size, keyframe).
+- **Decoding:** Windows' built-in H.264 and AAC MFTs (no extra libraries). Frames are converted NV12 → BGRA (BT.601/BT.709). Audio plays through `waveOut`.
+- **Sync:** if there is audio, the clock is the number of samples played by the audio device; otherwise it is the system clock. Late frames are skipped (`getVideoPlaybackQuality().droppedVideoFrames`), and playback waits when data runs out (`waiting`).
+- **MediaSource / SourceBuffer:**
+  - Buffering: `addSourceBuffer`, `appendBuffer` (real buffering that replaces overlapping ranges), `remove`, `abort`, `changeType`.
+  - Timing: `timestampOffset`, `appendWindowStart/End`, `mode = "sequence"`, `endOfStream`, `duration`, `setLiveSeekableRange`.
+  - Errors: `QuotaExceededError`.
+  - `buffered` returns real `TimeRanges`.
+- **HTMLMediaElement:**
+  - Playback: `play()` (Promise), `pause`, seeking with `currentTime` (`seeking`/`seeked`), `loop`, `autoplay`, `muted`/`volume`, and `playbackRate` (audio is muted at rates other than 1).
+  - State: `readyState`/`networkState`, `buffered`/`seekable`/`played`, `videoWidth/Height`, `getVideoPlaybackQuality`, `requestVideoFrameCallback`, `canPlayType`.
+  - Events: `loadedmetadata`, `loadeddata`, `canplay`, `canplaythrough`, `playing`, `waiting`, `timeupdate`, `ended`, `progress`, `resize`.
+  - Non-fragmented MP4 (`src="video.mp4"` or a Blob URL) also plays.
+- **Supported formats:** `video/mp4` + `avc1`/`avc3` (H.264) and `audio/mp4` + `mp4a.40.2/5/29` (AAC). VP9, AV1, Opus, WebM and DRM (EME) content are **not supported**. `MediaSource.isTypeSupported` returns `false` for them, so YouTube picks H.264/AAC streams.
+- **Painting:**
+  - `<video>` is a sized element (300×150 by default). The frame is fitted on a black background with its aspect ratio preserved.
+  - Frames reach the UI in a single message; intermediate frames are skipped if the UI is slow. Only the video's area is repainted.
+  - If `controls` is set, clicking plays/pauses.
+- **Streams:** `ReadableStream` (reader, `tee`, `pipeTo`, `pipeThrough`, `for await`), `WritableStream`, `TransformStream`, `TextDecoderStream`/`TextEncoderStream` and `Response.body`. The output matches Node/V8's native streams. `TextDecoder.decode(..., {stream: true})` correctly joins split UTF-8 sequences.
+- **Tests:** `js_runner --dom tests/js/media.js` (real decoding, seeking, playing to the end, progressive MP4), `js_runner --dom tests/js/streams.js`, and `JsTests` (playback via Blob URL, frame count).
 
 ---
 
-### Gerçek site uyumluluğu (v6)
+### Real-world site compatibility (v6)
 
-npm'deki 34 popüler kütüphane (React 18, Vue 3, jQuery, AngularJS, Preact, Alpine, htmx, d3, Chart.js, Three.js, RxJS, MobX, Immer, Babel, Svelte derleyicisi, lodash, moment, DOMPurify, Bootstrap, Swiper, GSAP, Knockout, Mithril, Handlebars, marked, zod…) merJS'te gerçekten çalıştırılarak test edilir; hepsi geçer.
+34 popular npm libraries are tested by actually running them in merJS, and all of them pass. They include React 18, Vue 3, jQuery, AngularJS, Preact, Alpine, htmx, d3, Chart.js, Three.js, RxJS, MobX, Immer, Babel, the Svelte compiler, lodash, moment, DOMPurify, Bootstrap, Swiper, GSAP, Knockout, Mithril, Handlebars, marked and zod.
 
-- **Proxy + tam Reflect:** tüm tuzaklar (`get/set/has/deleteProperty/ownKeys/getOwnPropertyDescriptor/defineProperty/getPrototypeOf/setPrototypeOf/isExtensible/preventExtensions/apply/construct`), `Proxy.revocable`, prototip zincirinde proxy, proxy diziler (`push/splice/sort` vb. tuzaklardan geçer), `Array.isArray`, `JSON.stringify`, `instanceof`. Vue 3, MobX, Immer, Chart.js buna dayanır.
-- **Etikete özgü prototipler:** `HTMLAnchorElement`, `HTMLInputElement`, `HTMLVideoElement → HTMLMediaElement`, `SVGSVGElement → SVGGraphicsElement → SVGElement` … (~90 tür). `el instanceof HTMLInputElement` artık yalnızca `<input>` için doğru.
-- **Web API paketi** (`tests/js/compat_prelude.js`, başlangıç betiğine gömülü): `FormData` (formdan okuma, çok parçalı gövde), `File`, `FileReader`, `DOMParser`, `XMLSerializer`, `document.implementation.createDocument`, `<a>.hostname/pathname/search/...`, form doğrulama (`validity`, `checkValidity`, `required/pattern/type=email`), `<dialog>`, popover, `Option`, `DOMRect`, olay türleri (`WheelEvent`, `PromiseRejectionEvent`…), `navigator.userAgentData/permissions/mediaDevices/connection`, `visualViewport`, `reportError`, `URL.canParse`; ES2023-2025: `Object.groupBy`, `Map.groupBy`, `Array.fromAsync`, `Set` birleşim/kesişim metotları, Iterator yardımcıları, `String.isWellFormed`, `Number.toExponential`, `AsyncFunction` / `GeneratorFunction` kurucuları.
-- **IndexedDB** (bellek içi, sekme ömrü boyunca): `open/upgradeneeded`, nesne depoları (`keyPath`, `autoIncrement`), dizinler (`unique`, `multiEntry`), `IDBKeyRange`, imleçler, işlem `complete/abort` ve geri alma, `ConstraintError`. `idb-keyval` ile test edildi.
-- **crypto.subtle.digest**: SHA-1 / 256 / 384 / 512 (Node.js ile aynı çıktı). Diğer SubtleCrypto işlemleri `NotSupportedError` ile reddedilir.
-- **Function.prototype.toString** gerçek kaynak metnini döndürür (`class A {…}`, `x => x * 2`); yerel işlevler `[native code]`. Eskiden her şey `[native code]` dönüyordu: YouTube'un yerel ES6 sınıf denetimi ve lodash/core-js'in "yerel mi?" denetimleri yanılıyordu.
-- **Ağ gerektiren ama desteklenmeyen API'ler** (`WebSocket`, `EventSource`, `Worker`): betik `ReferenceError` ile çökmesin diye tanımlıdır; bağlantı hemen `error`/`close` ile kapanır, siteler yedek yollarına geçer.
-- **Sınıf özel üyeleri (`#x`):** alanlar, metotlar, erişimciler, statikler, `#x in obj`. Her sınıf gövdesi kendi gizli anahtar kapsamıdır (ayrıştırma sırasında çözülür; tembel gövdeler dahil); erişim yalnızca nesnenin kendi özelliğine bakar (marka denetimi → `TypeError`), `JSON.stringify` / `Object.keys` / `for-in`'de görünmez, `A` ve `B extends A` içindeki aynı adlı `#x` çakışmaz.
-- Test: `js_runner --dom tests/js/compat.js` (63 test).
+- **Proxy + full Reflect:**
+  - All traps: `get/set/has/deleteProperty/ownKeys/getOwnPropertyDescriptor/defineProperty/getPrototypeOf/setPrototypeOf/isExtensible/preventExtensions/apply/construct`.
+  - `Proxy.revocable` and proxies on the prototype chain.
+  - Proxy arrays (`push/splice/sort` etc. go through the traps), plus `Array.isArray`, `JSON.stringify` and `instanceof`.
+  - Vue 3, MobX, Immer and Chart.js depend on this.
+- **Tag-specific prototypes:** `HTMLAnchorElement`, `HTMLInputElement`, `HTMLVideoElement → HTMLMediaElement`, `SVGSVGElement → SVGGraphicsElement → SVGElement` … (about 90 types). `el instanceof HTMLInputElement` is now true only for `<input>`.
+- **Web API bundle** (`tests/js/compat_prelude.js`, embedded in the startup script):
+  - Forms and files: `FormData` (reading from forms, multipart bodies), `File`, `FileReader`, form validation (`validity`, `checkValidity`, `required/pattern/type=email`), `Option`.
+  - Documents: `DOMParser`, `XMLSerializer`, `document.implementation.createDocument`, `<a>.hostname/pathname/search/...`.
+  - UI elements: `<dialog>`, popover, `DOMRect`, event types (`WheelEvent`, `PromiseRejectionEvent`…).
+  - Environment: `navigator.userAgentData/permissions/mediaDevices/connection`, `visualViewport`, `reportError`, `URL.canParse`.
+  - ES2023–2025: `Object.groupBy`, `Map.groupBy`, `Array.fromAsync`, `Set` union/intersection methods, Iterator helpers, `String.isWellFormed`, `Number.toExponential`, and the `AsyncFunction` / `GeneratorFunction` constructors.
+- **IndexedDB** (in memory, for the tab's lifetime):
+  - `open/upgradeneeded`, object stores (`keyPath`, `autoIncrement`) and indexes (`unique`, `multiEntry`).
+  - `IDBKeyRange`, cursors, and transaction `complete/abort` with rollback.
+  - `ConstraintError`.
+  - Tested with `idb-keyval`.
+- **crypto.subtle.digest:** SHA-1 / 256 / 384 / 512 (same output as Node.js). Other SubtleCrypto operations are rejected with `NotSupportedError`.
+- **Function.prototype.toString** returns the real source text (`class A {…}`, `x => x * 2`); native functions return `[native code]`. It used to return `[native code]` for everything, which fooled YouTube's native ES6 class check and lodash/core-js's "is it native?" checks.
+- **Class private members (`#x`):**
+  - Fields, methods, accessors, statics and `#x in obj`.
+  - Each class body is its own private-name scope, resolved at parse time (including lazy bodies).
+  - Access checks only the object's own member; a failed brand check throws `TypeError`.
+  - Private members do not show up in `JSON.stringify`, `Object.keys` or `for-in`.
+  - A `#x` with the same name in `A` and in `B extends A` does not collide.
+- Test: `js_runner --dom tests/js/compat.js` (63 tests).
 
-### test262 (resmi ECMAScript test paketi)
+### test262 (the official ECMAScript test suite)
 
-`tests/test262_runner.cpp` her testi tek süreçte yeni bir merJS ortamında çalıştırır (dil, Array, String, Object, JSON, Proxy, Reflect, RegExp, Promise, Map, Set; ~32 bin test). Bu sürümde geçen test sayısı **20.597 → 21.986**; motoru çökerten testler **5 → 0** (`yield *` + satır sonu ayrıştırıcı hatası). Kalan başarısızlıkların çoğu geçersiz sözdizimini reddetmemek (gerçek siteleri etkilemez) ve özellik tanımlayıcılarında `configurable` takibi.
+`tests/test262_runner.cpp` runs each test in a fresh merJS environment within a single process. It covers the language, Array, String, Object, JSON, Proxy, Reflect, RegExp, Promise, Map and Set, about 32,000 tests in total.
+- Passing tests went from **20,597 → 21,986**.
+- Tests that crashed the engine went from **5 → 0** (a `yield *` + line-break parser bug).
+- Most remaining failures are cases where invalid syntax is not rejected (this does not affect real sites), or `configurable` tracking in property descriptors.
 
-### merRx: kendi düzenli ifade motoru
+### merRx: our own regular expression engine
 
-MSVC `std::wregex` uzun girdilerde özyinelemeden yığın taşmasıyla çöküyor, çok yavaş ve geriye bakmayı, `m`/`s`/`y`/`d` bayraklarını desteklemiyordu. `src/js/js_regex.h` sıfırdan yazılmış ECMAScript motorudur:
+MSVC's `std::wregex` crashed with a stack overflow from recursion on long inputs. It was also very slow and did not support lookbehind or the `m`/`s`/`y`/`d` flags. `src/js/js_regex.h` is an ECMAScript engine written from scratch:
 
-- Desen AST'ye ayrıştırılır, bayt koduna derlenir; eşleştirici **açık geri izleme yığını** kullanır (C++ özyinelemesi yok → 1 MB'lık girdide bile yığın taşması yok).
-- Geriye bakma `(?<=…)` `(?<!…)` spesifikasyondaki gibi **sağdan sola** eşlenir; `m`, `s`, `u`, `y`, `d` (`indices`), adlandırılmış gruplar, `\k<ad>`, Annex B uyumluluğu (`{`, `]`, sekizlik kaçışlar…).
-- Gerçek Unicode genel kategori tabloları (`\p{L}`, `\p{Lu}`, `\p{N}`…, `tests/unitab.py` ile üretilir), betikler (`\p{Script=Greek}`), emoji özellikleri; Türkçe/Yunanca/Kiril büyük-küçük harf duyarsız eşleşme.
-- Tek karakterlik döngüler (`\s*`, `[^"]+`, `.*`) tek komutla çalışır; `test/match/replace/split` sonuç dizisi kurmadan doğrudan çekirdeği kullanır: 200 bin eşleşmede ~7 kat hızlı.
-- Felaket geri izleme (`/(a+)+$/`) adım bütçesiyle kesilir (`RangeError`), sekme donmaz.
-- 123 desenlik testte V8 ile aynı sonuç. Derleyemediği nadir yapılarda (`v` bayrağı küme işlemleri, bilinmeyen `\p{…}`) eski `std::regex` yoluna düşer; `MER_OLD_REGEX=1` ortam değişkeni eski motoru zorlar.
+- The pattern is parsed into an AST and compiled to bytecode. The matcher uses an **explicit backtracking stack** with no C++ recursion, so even a 1 MB input cannot overflow the stack.
+- Syntax and flags:
+  - Lookbehind `(?<=…)` `(?<!…)` matches **right to left**, as the spec requires.
+  - The `m`, `s`, `u`, `y` and `d` (`indices`) flags.
+  - Named groups and `\k<name>`.
+  - Annex B compatibility (`{`, `]`, octal escapes…).
+- Unicode:
+  - Real Unicode general category tables (`\p{L}`, `\p{Lu}`, `\p{N}`…, generated with `tests/unitab.py`).
+  - Scripts (`\p{Script=Greek}`) and emoji properties.
+  - Case-insensitive matching for Turkish, Greek and Cyrillic.
+- Single-character loops (`\s*`, `[^"]+`, `.*`) run as a single instruction. `test/match/replace/split` use the core directly without building a result array, which is about 7× faster over 200,000 matches.
+- Catastrophic backtracking (`/(a+)+$/`) is cut off by a step budget (`RangeError`), so the tab does not freeze.
+- Results match V8 on a 123-pattern test. For rare constructs it cannot compile (`v`-flag set operations, unknown `\p{…}`), it falls back to the old `std::regex` path. The `MER_OLD_REGEX=1` environment variable forces the old engine.
 
-### Asenkron ağ (fetch / XHR)
+### Asynchronous networking (fetch / XHR)
 
-`fetch()` ve asenkron `XMLHttpRequest` artık sekmenin iş parçacığını **bekletmez**: istek arka plan iş parçacığında gider, sonuç sekmenin görev kuyruğuna döner (`Host::RunAsync`, `main.cpp` → `PageHost::RunAsync`). Onlarca API isteği atan siteler paralel yüklenir, sayfa istek beklerken donmaz.
+`fetch()` and asynchronous `XMLHttpRequest` no longer **block** the tab's thread. The request goes out on a background thread, and the result returns to the tab's task queue (`Host::RunAsync`, `main.cpp` → `PageHost::RunAsync`). Sites that fire dozens of API requests load them in parallel, and the page does not freeze while waiting.
 
-- `AbortController` / `signal` ile iptal, `xhr.abort()`, `open()` sonrası eski yanıtın yok sayılması.
-- İstek gövdesi: dize, `ArrayBuffer`, `TypedArray`, `DataView`, `Blob`, `URLSearchParams`, `FormData` (otomatik `Content-Type`). Eskiden yalnızca dize gidiyordu; `Content-Type` başlığı iki kez gönderiliyordu.
+- Cancellation with `AbortController` / `signal`, `xhr.abort()`, and the old response is ignored after `open()`.
+- Request bodies: string, `ArrayBuffer`, `TypedArray`, `DataView`, `Blob`, `URLSearchParams` and `FormData` (with an automatic `Content-Type`). Previously only strings were sent, and the `Content-Type` header was sent twice.
 - XHR `responseType`: `json`, `arraybuffer`, `blob`, `document`.
 
-### Güncelleme: GitHub Releases (v6.4)
+### Updates: GitHub Releases (v6.4)
 
-Menü → **merOS Shield Hakkında / Güncelleme** (ya da adres çubuğuna `about:update`) Chrome'daki "Hakkında" sayfası gibi açılır: "merOS Shield güncel" / "Yeni sürüm hazır → Şimdi güncelle" / indirme çubuğu / "Yeniden başlat".
+Menu → **About merOS Shield / Updates** (or `about:update` in the address bar) opens like Chrome's "About" page. It shows one of these states: "merOS Shield is up to date", "A new version is ready → Update now", a download progress bar, or "Restart".
 
-- Sürüm `src/version.h` içindeki `kAppVersion`; depo `kUpdateRepo` (`sahip/depo`). Derlemeden değiştirmek için exe'nin yanına `merOS_guncelleme.txt` (ilk satır: `sahip/depo` ya da `https://github.com/sahip/depo`).
-- `https://api.github.com/repos/<depo>/releases/latest` okunur; etiket (`v6.5.0`) `kAppVersion` ile karşılaştırılır. Açılışta arka planda sessizce denetlenir; yeni sürüm varsa menüde **●** işareti çıkar.
-- Sürümde **`merOSShield.exe`** adlı bir dosya (asset) olmalı. İndirme yalnızca `github.com` / `*.githubusercontent.com` adreslerinden yapılır; GitHub'ın verdiği **SHA-256 özeti** ile doğrulanır (uyuşmazsa dosya kullanılmaz), `MZ` başlığı denetlenir.
-- Kurulum: çalışan exe `merOSShield.exe.old` olarak yeniden adlandırılır, yenisi yerine konur (hata olursa eski sürüm geri alınır); eski dosya sonraki açılışta silinir. Program yazılamayan bir klasördeyse (ör. Program Files) açık bir hata mesajı gösterilir.
-- **Yeni sürüm yayınlamak:** `kAppVersion`'ı artır → Release derle → GitHub'da *Releases → Draft a new release*, etiket `v6.5.0`, `bin\x64\Release\merOSShield.exe` dosyasını ekle → *Publish*. Sürüm notları güncelleme sayfasında gösterilir (`#` başlık, `-` madde, `**kalın**`).
+- The version is `kAppVersion` in `src/version.h`, and the repository is `kUpdateRepo` (`owner/repo`). To change it without rebuilding, put `merOS_guncelleme.txt` next to the exe; its first line is `owner/repo` or `https://github.com/owner/repo`.
+- The updater reads `https://api.github.com/repos/<repo>/releases/latest` and compares the tag (e.g. `v6.5.0`) with `kAppVersion`. It checks silently in the background at startup. If a new version exists, a **●** mark appears in the menu.
+- The release must have an asset named **`merOSShield.exe`**.
+  - Downloads are only made from `github.com` / `*.githubusercontent.com`.
+  - The file is verified against the **SHA-256 digest** provided by GitHub; on a mismatch it is not used.
+  - The `MZ` header is checked.
+- Installation:
+  - The running exe is renamed to `merOSShield.exe.old` and the new one takes its place. If something fails, the old version is restored.
+  - The old file is deleted at the next launch.
+  - If the program is in a folder it cannot write to (e.g. Program Files), a clear error message is shown.
+- **Publishing a new version:**
+  1. Bump `kAppVersion` and build Release.
+  2. On GitHub, go to *Releases → Draft a new release* and use the tag `v6.5.0`.
+  3. Attach `bin\x64\Release\merOSShield.exe` and click *Publish*.
 
-### Site uyumluluğu: CSS, CSSOM, gerçek getComputedStyle (v6.2)
+  Release notes are shown on the update page (`#` headings, `-` bullets, `**bold**`).
 
-Bu sürümde gerçek Chrome ile **ölçerek** karşılaştırma yapıldı (`tests/layoutdiff`): aynı sayfa hem Chrome'da hem MerEngine'de yerleştirilip her elemanın kutusu karşılaştırılır. 96 gerçek şablon sayfasında (Bootstrap/AdminLTE/StartBootstrap) doğru konumlanan kutu oranı %34 → %47; 50 maddelik modern CSS özellik testinde 49/50 Chrome ile aynı.
+### Site compatibility: CSS, CSSOM, real getComputedStyle (v6.2)
 
-- **`rem` birimi** artık `<html>`'in yazı boyutuna göre (önceden sabit 16px'ti: `html{font-size:62.5%}` kullanan sitelerde her şey 1,6 kat büyüktü).
-- **CSS iç içe yazım (Nesting)**: `.kart { & .baslik {…} .ikon {…} @media (…) {…} }` — modern sitelerde çok yaygın; önceden iç kurallar tamamen yok sayılıyordu.
-- **`@layer` kademeli sıralaması**: katmansız kurallar katmanlıları ezer, `@layer a, b;` sırası, `!important` ters sırası, `@import … layer()` (Tailwind v4).
-- **`@property`** başlangıç değerleri, **`:nth-child(… of S)`**, **`@supports not (…)`** geçersiz değer denetimi.
-- **`line-height: normal`** yazı tipinin gerçek satır yüksekliği; yüzde `line-height` doğru kalıtılıyor; başlıklar `line-height`'ı artık zorla 1.2 yapmıyor.
-- **`letter-spacing` / `word-spacing`** (önceden hiç yoktu), `text-transform` artık içeriğe göre genişlik hesabında da uygulanıyor (büyük harfli düğmelerin ikinci satıra düşmesi düzeldi).
-- **Flex**: kapsayıcıya göre esneme `.h-100` kartlarda (eşit yükseklikte kartlar), çapraz eksende `margin: auto` (`my-auto`), kutu ölçüleri.
-- **Form denetimleri**: CSS dolgu/kenarlık verilen `<input>`'ların yüksekliği, `<textarea rows>`, `<select>` ve düğmelerde `border-box`.
-- **CSSOM**: `<style>.sheet`, `document.styleSheets`, `insertRule`/`deleteRule`, `cssRules`, `rule.style.setProperty`. **emotion, styled-components, MUI** üretimde stilleri böyle ekler; önceden `.sheet` olmadığı için bu React siteleri boş ya da stilsiz açılıyordu.
-- **Gerçek `getComputedStyle`**: önceden her öğe için sabit değerler (`display:block`, `position:static`, siyah renk…) dönüyordu; şimdi hesaplanmış stilden (display, position, renkler, kenar boşlukları, flex, z-index, `--değişkenler`…).
-- **`<link>` `load` olayı** ve yansıtılan nitelikler (`link.rel`, `link.media`, `script.type`, `img.srcset`…): `<link rel="preload" onload="this.rel='stylesheet'">`, `media="print" onload="this.media='all'"` ve Vite/webpack'in JS ile eklediği CSS dosyaları artık uygulanıyor.
-- `getBoundingClientRect` artık her blok kutusunun gerçek kenarlık kutusunu verir (önceden arka planı olmayan kutular için içeriğin birleşimiydi).
-- Testler: `tests/js/cssom.js` (16), `tests/js/linkload.js`; emotion + styled-components + React üretim paketleriyle doğrulandı.
+This version was **measured** against real Chrome (`tests/layoutdiff`): the same page is laid out in both Chrome and MerEngine, and every element's box is compared.
+- On 96 real template pages (Bootstrap/AdminLTE/StartBootstrap), the share of correctly positioned boxes went from 34% → 47%.
+- On a 50-item modern CSS feature test, 49/50 match Chrome.
 
-### Web Worker, WebSocket, üst düzey await (v6.1)
+- **The `rem` unit** is now relative to the `<html>` font size. It used to be a fixed 16px, so on sites using `html{font-size:62.5%}` everything was 1.6× too large.
+- **CSS Nesting:** `.card { & .title {…} .icon {…} @media (…) {…} }`. This is very common on modern sites; inner rules used to be ignored entirely.
+- **`@layer` cascade order:** unlayered rules beat layered ones, the `@layer a, b;` order is respected, `!important` reverses the order, and `@import … layer()` works (Tailwind v4).
+- **`@property`** initial values, **`:nth-child(… of S)`**, and invalid-value checks in **`@supports not (…)`**.
+- **`line-height: normal`** uses the font's real line height. Percentage `line-height` inherits correctly, and headings no longer force `line-height` to 1.2.
+- **`letter-spacing` / `word-spacing`** (previously missing entirely). `text-transform` is now also applied when measuring intrinsic width, so uppercase buttons no longer wrap to a second line.
+- **Flex:** stretching to the container in `.h-100` cards (equal-height cards), cross-axis `margin: auto` (`my-auto`) and box sizing.
+- **Form controls:** height of `<input>`s with CSS padding/borders, `<textarea rows>`, and `border-box` for `<select>` and buttons.
+- **CSSOM:** `<style>.sheet`, `document.styleSheets`, `insertRule`/`deleteRule`, `cssRules` and `rule.style.setProperty`. **emotion, styled-components and MUI** inject styles this way in production. Without `.sheet`, these React sites used to open blank or unstyled.
+- **Real `getComputedStyle`:** it used to return fixed values for every element (`display:block`, `position:static`, black color…). It now reads the computed style: display, position, colors, margins, flex, z-index, `--variables` and more.
+- **`<link>` `load` event** and reflected attributes (`link.rel`, `link.media`, `script.type`, `img.srcset`…). `<link rel="preload" onload="this.rel='stylesheet'">`, `media="print" onload="this.media='all'"`, and CSS files that Vite/webpack add from JS are now applied.
+- `getBoundingClientRect` now returns the real border box of every block box. For boxes without a background, it used to return the union of their content.
+- Tests: `tests/js/cssom.js` (16) and `tests/js/linkload.js`. Verified with the emotion, styled-components and React production bundles.
 
-- **Web Worker / SharedWorker:** `new Worker(url)` artık gerçekten çalışır (önceden hata olayıyla kapanan bir yer tutucuydu). Worker betiği sayfayla aynı merJS iş parçacığında, kendi `self` kapsamında koşar: `window`/`document` yoktur, `self instanceof WorkerGlobalScope` doğrudur, üst düzey `var`'lar sayfaya sızmaz. `postMessage` her zaman eşzamansızdır ve yapılandırılmış kopya kullanır (`Map`, `Set`, `Date`, döngüler, `TypedArray`; `MessagePort`/`Blob` kimliği korunur, fonksiyon → `DataCloneError`). `importScripts`, modül worker'lar (`{type:'module'}`), `blob:`/`data:` adresleri, `terminate()`/`close()` (zamanlayıcıları iptal eder), hata olayları ve `MessageChannel` port aktarımı (Comlink tarzı) desteklenir.
-- **WebSocket:** WinHTTP'nin WebSocket API'siyle gerçek bağlantı (`ws://`, `wss://`; HTTPS sayfadan `ws://` engellenir). Metin ve ikili ileti (`binaryType` `blob`/`arraybuffer`), alt protokol seçimi, `close(kod, neden)`, sunucu kapatması, `CloseEvent`. Bağlantı kurma ve ileti bekleme arka plan iş parçacığındadır; sekme kapanınca bekleyen bağlantı kesilir.
-- **Üst düzey `await` (modüller):** `<script type="module">` ve `import()` gövdesinde fonksiyon dışı `await` ve `for await` çalışır. Modül gövdesi askıya alınabilir; `import()` gövde bitince çözülür, `export const x = await ...` doğru dışa aktarılır.
-- **`data:` ve `blob:` adresleri:** `fetch('data:...')` ve `import(URL.createObjectURL(blob))` / `import('data:text/javascript,...')` destekleniyor.
-- **MessagePort kuyruğu:** `start()` çağrılana ya da `onmessage` atanana kadar iletiler bekletilir (önceden erken gelen ileti kayboluyordu).
-- **Düzeltme:** `structuredClone` içinde henüz `.buffer`'ı okunmamış `TypedArray` çöküyordu (boş işaretçi).
-- Testler: `tests/js/worker.js` (24), `tests/js/websocket.js` (25, Linux düzeneğindeki yankı sunucusuyla), `tests/js/tla.js` (8). `js_runner` artık `Host::RunAsync`'i gerçek iş parçacıklarıyla çalıştırır.
+### Web Worker, WebSocket, top-level await (v6.1)
 
-### merJS hızlandırma
+- **Web Worker / SharedWorker:** `new Worker(url)` now really runs; it used to be a placeholder that closed with an error event.
+  - The worker script runs on the same merJS thread as the page, in its own `self` scope. There is no `window`/`document`, `self instanceof WorkerGlobalScope` is true, and top-level `var`s do not leak into the page.
+  - `postMessage` is always asynchronous and uses structured clone. `Map`, `Set`, `Date`, cycles and `TypedArray` are copied, and `MessagePort`/`Blob` identity is preserved. A function throws `DataCloneError`.
+  - Also supported: `importScripts`, module workers (`{type:'module'}`), `blob:`/`data:` URLs, `terminate()`/`close()` (which cancel timers), error events and `MessageChannel` port transfer (Comlink style).
+- **WebSocket:** real connections through WinHTTP's WebSocket API (`ws://`, `wss://`). `ws://` from an HTTPS page is blocked.
+  - Text and binary messages (`binaryType` `blob`/`arraybuffer`) and subprotocol selection.
+  - `close(code, reason)`, server-initiated close and `CloseEvent`.
+  - Connecting and waiting for messages happen on a background thread. Closing the tab cuts any pending connection.
+- **Top-level `await` (modules):** `await` and `for await` outside functions work in `<script type="module">` and `import()` bodies. A module body can suspend. `import()` resolves when the body finishes, and `export const x = await ...` exports correctly.
+- **`data:` and `blob:` URLs:** `fetch('data:...')`, `import(URL.createObjectURL(blob))` and `import('data:text/javascript,...')` are supported.
+- **MessagePort queue:** messages are held until `start()` is called or `onmessage` is set. Messages that arrived early used to be lost.
+- **Fix:** a `TypedArray` whose `.buffer` had not yet been read crashed inside `structuredClone` (null pointer).
+- Tests: `tests/js/worker.js` (24), `tests/js/websocket.js` (25, using the echo server in the Linux test harness) and `tests/js/tla.js` (8). `js_runner` now runs `Host::RunAsync` with real threads.
 
-- **Değişken arama**: adlar ayrıştırma sırasında atomlara (tamsayı) çevrilir; kapsam zinciri dize karşılaştırması yerine atomla aranır.
-- **Tembel ayrıştırma**: fonksiyon gövdeleri ilk çağrıya kadar yalnızca parantez eşlenerek atlanır (V8'deki gibi); hemen çağrılan `(function(){...})()` kalıpları doğrudan ayrıştırılır. Büyük betiklerde ayrıştırma ~3 kat hızlandı.
-- **AST arena + dize havuzu**: düğümler blok blok ayrılır, aynı tanımlayıcılar tek kopya tutulur.
-- **Hızlı yollar**: sayısal ikili işlemler, `ToInt32`, `s += x` (dize tek sahipliyse yerinde ekleme — döngüde dize kurmak O(n²) değil O(n)), düzenli ifade girdi önbelleği.
-- Sonuç: büyük bir kütüphane kıyas betiği 5,1 sn → ~1,45 sn.
+### merJS speedups
 
-### Çizim kalitesi
+- **Variable lookup:** names are turned into atoms (integers) at parse time, so the scope chain is searched by atom instead of by string comparison.
+- **Lazy parsing:** function bodies are skipped by bracket matching until their first call (as in V8). Immediately invoked `(function(){...})()` patterns are parsed directly. Parsing is about 3× faster on large scripts.
+- **AST arena + string pool:** nodes are allocated in blocks, and identical identifiers are stored once.
+- **Fast paths:**
+  - Numeric binary operations and `ToInt32`.
+  - `s += x` appends in place when the string has a single owner, so building a string in a loop is O(n) instead of O(n²).
+  - A regex input cache.
+- Result: a large library benchmark script went from 5.1 s → about 1.45 s.
 
-- **`box-shadow`**: çoklu gölge, `spread`, renk/saydamlık; bulanıklık Gauss dağılımına (σ = blur/2) göre katmanlanan yuvarlak dikdörtgenlerle çizilir. Saydam kutularda gölge kutunun altına taşmaz. (`inset` henüz çizilmez.)
-- **Degradeler**: `linear-gradient` (açı, `to right`, `to top right` köşe yönleri), `radial-gradient` (elips/`circle`), `repeating-linear/radial-gradient`, yüzde ve px durakları, çift konumlu duraklar (`#111 0 10px`), `border-radius` ile kırpma, `opacity`.
-- **`text-overflow: ellipsis`** (tek satır, `nowrap` + `overflow:hidden`) ve **`-webkit-line-clamp`** (`display:-webkit-box`): taşan metin `…` ile kesilir — YouTube video başlıkları ve açıklamaları Chrome'daki gibi görünür.
-- Chromium başlıksız ekran görüntüleriyle yan yana karşılaştırılarak doğrulandı; `EngineTests` bunlar için yerleşim testleri içerir.
+### Rendering quality
 
-## Güvenlik ve gizlilik
+- **`box-shadow`:** multiple shadows, `spread`, color/transparency. Blur is drawn with rounded rectangles layered on a Gaussian distribution (σ = blur/2). On transparent boxes the shadow does not bleed under the box. (`inset` is not drawn yet.)
+- **Gradients:**
+  - `linear-gradient` (angles, `to right`, `to top right` corner directions), `radial-gradient` (ellipse/`circle`) and `repeating-linear/radial-gradient`.
+  - Percentage and px stops, and double-position stops (`#111 0 10px`).
+  - Clipping with `border-radius`, and `opacity`.
+- **`text-overflow: ellipsis`** (single line, `nowrap` + `overflow:hidden`) and **`-webkit-line-clamp`** (`display:-webkit-box`) cut overflowing text with `…`, so YouTube video titles and descriptions look as they do in Chrome.
+- Verified side by side against headless Chromium screenshots. `EngineTests` includes layout tests for these.
 
-- **Yalnızca HTTPS önceliği:** HTTP adresleri önce HTTPS'e yükseltilir; düz HTTP için açık onay gerekir. Geçersiz sertifikalar asla atlanmaz.
-- **Reklam ve izleyici engelleyici:** bilinen alan adlarına giden alt kaynak istekleri (resim, CSS, betik, fetch/XHR, modül) ağa çıkmadan düşürülür.
-- **Tek politika noktası:** JS'ten yapılan `fetch`, `XMLHttpRequest` ve `import` istekleri de sayfayla aynı kurallardan (`CheckRequest`) geçer; karışık içerik engellenir.
-- **CORS ve çerezler:** başka kökene giden isteklerde `Origin` başlığı gönderilir, yanıt `Access-Control-Allow-Origin` ile doğrulanır; çerezler yalnızca aynı kökene gider. Üçüncü taraf çerezi yok, diske çerez yazılmaz. Alt kaynak, `fetch`/XHR ve modül isteklerinde `Referer` Chrome'un varsayılan politikasıyla (`strict-origin-when-cross-origin`) gönderilir: aynı kökene tam adres, başka kökene yalnızca köken (`https://site.com/`), HTTPS'ten HTTP'ye hiç. (YouTube gömülü oynatıcısı Referer olmadan "Video player configuration error" / hata 153 verir.) Üst düzey gezinmelerde Referer gönderilmez.
-- **Yerel dosyalar:** web sayfaları bilgisayardaki dosyalara ulaşamaz; yerel bir sayfa yalnızca kendi klasöründeki dosyaları yükleyebilir.
-- **JS kum havuzu:** her sekme kendi iş parçacığında; adım, bellek ve özyineleme sınırları, kullanıcı tarafından durdurulabilir betikler; açılır pencere yok.
-- **Kimlik avı önlemleri:** `kullanici@banka.com@kotu.site` gibi adresler uyarıyla durdurulur.
-- **Yönlendirme denetimi:** yönlendirmeler elle izlenir (en fazla 10); HTTPS'ten HTTP'ye düşürme ve genel bir siteden yerel ağa (127.0.0.1, 192.168.x.x, 169.254.169.254 …) yönlendirme engellenir. Elle eklenmiş `Cookie`/`Authorization` başlıkları başka kökene taşınmaz.
-- **Yerel ağ koruması:** genel web sayfaları yerel ağdaki adreslere (yönlendirici, NAS, `localhost` servisleri) istek gönderemez.
-- **Çerez kuralları:** JS `HttpOnly` çerezleri okuyamaz/ezemez/oluşturamaz; `Secure` çerezler yalnızca HTTPS'te; `Set-Cookie` JS'e gösterilmez; kontrol karakterli çerez satırları reddedilir.
-- **Yasak istek başlıkları:** `fetch`/XHR ile `Host`, `Cookie`, `Origin`, `Referer`, `Sec-*` gibi başlıklar ayarlanamaz; başlıklardaki CR/LF temizlenir.
-- **Pano:** sayfalar sistem panosunu okuyamaz ve sessizce değiştiremez (`navigator.clipboard` sekmeye özel).
-- **Güvenli rastgelelik:** `crypto.getRandomValues` / `randomUUID` işletim sisteminin şifreleme üretecini (BCrypt) kullanır.
-- **Yerel dosya okuyucu:** aygıt adları (`CON`, `NUL`, `COM1` …), NTFS alternatif veri akışları, UNC yolları, `..` parçaları ve kodlanmış NUL reddedilir; yalnızca disk dosyaları açılır.
-- **Dahili sayfalar:** web sayfaları `about:` ayar sayfalarını açamaz; hata ve kaynak sayfalarında betik çalışmaz.
-- **MP4 ayrıştırıcı:** tüm kutu/örnek sayıları ve uzunluklar taşmaya karşı sınırlanır (bozuk ya da kötü niyetli videolar).
-- **İşletim sistemi korumaları:** CFG, yalnızca System32 DLL'leri, uzak/düşük bütünlüklü DLL yasağı, sıkı tanıtıcı denetimi, sistem dışı font yasağı.
+## Security and privacy
+
+- **HTTPS first:** HTTP URLs are upgraded to HTTPS first, and plain HTTP needs explicit approval. Invalid certificates are never bypassed.
+- **Ad and tracker blocker:** subresource requests to known domains (images, CSS, scripts, fetch/XHR, modules) are dropped before they reach the network.
+- **Single policy point:** `fetch`, `XMLHttpRequest` and `import` requests made from JS go through the same rules as the page (`CheckRequest`). Mixed content is blocked.
+- **CORS and cookies:**
+  - Cross-origin requests send an `Origin` header, and the response is checked against `Access-Control-Allow-Origin`.
+  - Cookies only go to the same origin. There are no third-party cookies, and no cookies are written to disk.
+  - Subresource, `fetch`/XHR and module requests send `Referer` using Chrome's default policy (`strict-origin-when-cross-origin`):
+    - the full URL to the same origin;
+    - only the origin (`https://site.com/`) to other origins;
+    - nothing from HTTPS to HTTP.
+
+    (The YouTube embedded player fails with "Video player configuration error" / error 153 without a Referer.)
+  - Top-level navigations do not send a Referer.
+- **Local files:** web pages cannot reach files on the computer. A local page can only load files from its own folder.
+- **JS sandbox:** each tab runs on its own thread with step, memory and recursion limits. The user can stop scripts, and there are no pop-up windows.
+- **Anti-phishing:** URLs like `user@bank.com@evil.site` are stopped with a warning.
+- **Redirect checks:**
+  - Redirects are followed manually, up to 10.
+  - Blocked: downgrades from HTTPS to HTTP, and redirects from a public site to the local network (127.0.0.1, 192.168.x.x, 169.254.169.254 …).
+  - Manually added `Cookie`/`Authorization` headers are not carried to another origin.
+- **Local network protection:** public web pages cannot send requests to addresses on the local network (router, NAS, `localhost` services).
+- **Cookie rules:**
+  - JS cannot read, overwrite or create `HttpOnly` cookies.
+  - `Secure` cookies are only sent over HTTPS.
+  - `Set-Cookie` is not exposed to JS.
+  - Cookie lines with control characters are rejected.
+- **Forbidden request headers:** headers like `Host`, `Cookie`, `Origin`, `Referer` and `Sec-*` cannot be set from `fetch`/XHR, and CR/LF in headers is stripped.
+- **Clipboard:** pages cannot read the system clipboard or silently change it (`navigator.clipboard` is per tab).
+- **Secure randomness:** `crypto.getRandomValues` / `randomUUID` use the operating system's cryptographic generator (BCrypt).
+- **Local file reader:** device names (`CON`, `NUL`, `COM1` …), NTFS alternate data streams, UNC paths, `..` segments and encoded NUL are rejected. Only disk files are opened.
+- **Internal pages:** web pages cannot open the `about:` settings pages, and scripts do not run on error and source pages.
+- **MP4 parser:** all box/sample counts and lengths are bounded against overflow (corrupt or malicious videos).
+- **OS mitigations:** CFG, System32-only DLLs, no remote/low-integrity DLLs, strict handle checks and no non-system fonts.
 
 ---
 
-## Bilinen sınırlar
+## Known limitations
 
-- Video: yalnızca H.264 + AAC (MP4). VP9/AV1/Opus/WebM ve DRM'li içerik yok; `playbackRate` 1 dışındayken ses kapalı. YouTube'un oynatıcı betiği merJS'te ağır çalıştığı için akış başlaması gecikebilir.
-- Sekme yalıtımı iş parçacığı düzeyindedir, süreç düzeyinde değil: betik donmaları ve bellek patlamaları yalıtılır, ancak motorun kendi kodunda (C++) bir çökme hâlâ tüm tarayıcıyı kapatır; betik dışı (yerel) bir sonsuz döngü kesilemez, yalnızca sekme kapatılıp bırakılır. Çok süreçli (AppContainer) çizim süreçleri henüz yok.
-- Çok büyük tek sayfa uygulamaları (Gmail, YouTube masaüstü JS'i) merJS ile tam çalışmaz.
-- Shadow DOM: `adoptedStyleSheets`, shadow ağacı içindeki `<link rel=stylesheet>`, `::part()`, özelleştirilmiş yerleşik öğeler (`is="..."`) ve form ilişkili özel öğeler (`ElementInternals`) henüz yok.
-- `EventSource` ve `WebAssembly` henüz yok (`EventSource` hata olayıyla kapanan yer tutucudur). IndexedDB kalıcı değil (sekme kapanınca silinir); SubtleCrypto yalnızca `digest`.
-- Worker'lar sayfayla aynı iş parçacığında çalışır: eşzamansızlık doğru, ama gerçek paralellik yok (ağır worker hesabı sayfayı da bekletir). Worker içinde serbest atama (`x = 1`, `var` olmadan) sayfanın global nesnesine yazar.
-- Android sürümünde WebSocket henüz bağlanmaz (hata + `close` 1006).
-- merJS: üst düzey `await` içeren bir modülü statik `import` eden modül, onun bitmesini beklemez (dinamik `import()` bekler). Çok nadir konumlardaki `await` (sınıf hesaplanan anahtarı, destructuring varsayılan değeri, `x++` hedefi) eski senkron bekleme yoluna düşer.
+- **Video:** only H.264 + AAC (MP4). There is no VP9/AV1/Opus/WebM or DRM content, and audio is muted when `playbackRate` is not 1. YouTube's player script is heavy in merJS, so stream start may be delayed.
+- **Tab isolation** is thread-level, not process-level.
+  - Script hangs and memory blowups are isolated.
+  - A crash in the engine's own (C++) code still closes the whole browser. A crash report is written to `merOS_cokme.txt`.
+  - A non-script (native) infinite loop cannot be interrupted; the tab can only be closed and abandoned.
+  - There are no multi-process (AppContainer) rendering processes yet.
+- **Very large single-page apps** (Gmail, YouTube's desktop JS) do not fully work in merJS.
+- **Shadow DOM:** `adoptedStyleSheets`, `<link rel=stylesheet>` inside shadow trees, `::part()`, customized built-in elements (`is="..."`) and form-associated custom elements (`ElementInternals`) are not available yet.
+- **Missing APIs:** `EventSource` and `WebAssembly` (`EventSource` is a placeholder that closes with an error event). IndexedDB is not persistent (cleared when the tab closes), and SubtleCrypto only supports `digest`.
+- **Workers** run on the same thread as the page. Asynchrony is correct, but there is no real parallelism (heavy worker computation also makes the page wait). A free assignment inside a worker (`x = 1`, without `var`) writes to the page's global object.
+- **Android:** WebSocket does not connect yet (error + `close` 1006).
+- **merJS modules:** a module that statically `import`s a module containing top-level `await` does not wait for it to finish (dynamic `import()` does). `await` in very rare positions (a class computed key, a destructuring default, an `x++` target) falls back to the old synchronous wait path.
 
-## Yol haritası
+## Roadmap
 
-1. [x] fetch / XHR / Headers, TypedArray, TextEncoder/Decoder, ES modülleri, Intl
-1. [x] Gerçek async/await, tembel üreteçler, async üreteçler, `for await`
-1. [x] Custom Elements + Shadow DOM (Lit 3 uyumlu)
-1. [x] merJS hızlandırma (atomlar, tembel ayrıştırma, hızlı yollar)
-1. [x] Gerçek video oynatma (MSE, H.264/AAC)
-1. [x] Gölge, degrade, üç nokta / satır sınırı
-1. [x] Proxy/Reflect, web API paketi, etiket prototipleri, kendi regex motoru (merRx), asenkron fetch/XHR
-1. [x] IndexedDB (bellek içi), crypto.subtle.digest, Function.prototype.toString
-1. [x] Web Worker / SharedWorker, WebSocket, modüllerde üst düzey await
-1. [x] CSS Nesting, @layer, rem, letter-spacing, CSSOM (emotion/styled-components), gerçek getComputedStyle
-1. [ ] Kalıcı IndexedDB, EventSource
-2. [x] Türkçe / İngilizce arayüz
-3. [x] Sekmeli gezinme
-4. [x] Sayfada bul, metin seçimi, pano, sağ tık menüsü, sayfa kaynağı
-5. [x] position: fixed/absolute, z-index, border-radius, maske simgeleri, SVG
-6. [x] YouTube görünümü (arama, kanal, liste, video sayfası)
-7. [ ] Yer imleri ve geçmiş sayfası
-8. [ ] İndirme yöneticisi (onaylı)
-8. [x] Sekme başına iş parçacığı, donma bekçisi, “Sayfayı durdur”
-9. [ ] Çok süreçli mimari: AppContainer içinde kısıtlı çizim süreçleri
+- [x] fetch / XHR / Headers, TypedArray, TextEncoder/Decoder, ES modules, Intl
+- [x] Real async/await, lazy generators, async generators, `for await`
+- [x] Custom Elements + Shadow DOM (Lit 3 compatible)
+- [x] merJS speedups (atoms, lazy parsing, fast paths)
+- [x] Real video playback (MSE, H.264/AAC)
+- [x] Shadows, gradients, ellipsis / line clamp
+- [x] Proxy/Reflect, Web API bundle, tag prototypes, own regex engine (merRx), async fetch/XHR
+- [x] IndexedDB (in memory), crypto.subtle.digest, Function.prototype.toString
+- [x] Web Worker / SharedWorker, WebSocket, top-level await in modules
+- [x] CSS Nesting, @layer, rem, letter-spacing, CSSOM (emotion/styled-components), real getComputedStyle
+- [x] Hybrid YouTube player, auto-update via GitHub Releases, crash reports
+- [x] Turkish / English UI
+- [x] Tabbed browsing
+- [x] Find in page, text selection, clipboard, right-click menu, page source
+- [x] position: fixed/absolute, z-index, border-radius, mask icons, SVG
+- [x] YouTube view (search, channel, playlist, video page)
+- [x] Per-tab threads, hang watchdog, "Stop page"
+- [ ] Persistent IndexedDB, EventSource
+- [ ] Bookmarks and history page
+- [ ] Download manager (with confirmation)
+- [ ] Multi-process architecture: restricted rendering processes inside AppContainer
