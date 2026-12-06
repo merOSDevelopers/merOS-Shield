@@ -26,8 +26,9 @@ static std::atomic<int> g_pending{0};
 struct TestHost : Host {
   void Log(int, const std::wstring&) override {}
   void Navigate(const std::wstring&) override {}
-  std::wstring PageUrl() override { return L"https://ornek.com/"; }
-  std::wstring Resolve(const std::wstring& r) override { return mer::ResolveUrl(L"https://ornek.com/", r); }
+  static std::wstring BaseUrl() { const char* e = getenv("MER_RUNNER_URL"); if (!e) return L"https://ornek.com/"; std::wstring w; for (const char* c = e; *c; c++) w += (wchar_t)(unsigned char)*c; return w; }
+  std::wstring PageUrl() override { return BaseUrl(); }
+  std::wstring Resolve(const std::wstring& r) override { return mer::ResolveUrl(BaseUrl(), r); }
   void ViewportSize(double& w, double& h) override { w = 1200; h = 800; }
   bool NodeRect(const Node*, double& x, double& y, double& w, double& h) override { x = y = 0; w = 100; h = 20; return true; }
   // getComputedStyle: belgedeki <style> ogelerinden (CSSOM dahil) gercek stil hesabi
