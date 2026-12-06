@@ -423,6 +423,9 @@ std::wstring YouTubeHybridScript(bool tr) {
     std::wstring t3 = tr ? L"Sessiz" : L"Muted";
     std::wstring t4 = tr ? L"Ses" : L"Sound";
     std::wstring t5 = tr ? L"Sistem tarayıcısında aç" : L"Open in system browser";
+    std::wstring t6 = tr ? L"Daha fazla göster" : L"Show more";
+    std::wstring t7 = tr ? L"Daha az göster" : L"Show less";
+    std::wstring t8 = tr ? L"Ara" : L"Search";
     std::wstring js = LR"JS((function () {
   'use strict';
   if (window.__merosYtHybrid) return;
@@ -483,7 +486,8 @@ std::wstring YouTubeHybridScript(bool tr) {
     ui.s = el('button', 'background:none;border:1px solid #555;color:#fff;border-radius:4px;padding:2px 8px;cursor:pointer', T4);
     ui.q = el('button', 'background:none;border:1px solid #555;color:#fff;border-radius:4px;padding:2px 8px;cursor:pointer', kal + 'p');
     bar.appendChild(ui.b); bar.appendChild(ui.z); bar.appendChild(ui.c); bar.appendChild(ui.s); bar.appendChild(ui.q);
-    box.appendChild(v); box.appendChild(ui.d); box.appendChild(bar);
+)JS"
+        LR"JS(    box.appendChild(v); box.appendChild(ui.d); box.appendChild(bar);
     function toggle() { if (v.paused || v.ended) v.play(); else v.pause(); draw(); }
     ['timeupdate', 'play', 'pause', 'progress', 'durationchange', 'seeked'].forEach(function (e) { v.addEventListener(e, draw); });
     v.addEventListener('waiting', function () { say(T1); });
@@ -518,6 +522,7 @@ std::wstring YouTubeHybridScript(bool tr) {
       if (box && box.parentNode) box.parentNode.removeChild(box);
       if (v) { try { v.pause(); v.removeAttribute('src'); } catch (e) {} }
       box = null; v = null; cur = null;
+      infoTick(null);
       return;
     }
     // YouTube'un kendi videosunu sustur ve durdur (ayni anda iki ses olmasin)
@@ -530,6 +535,228 @@ std::wstring YouTubeHybridScript(bool tr) {
       cur = id;
     }
     draw();
+    infoTick(id);
+  }
+  // ---- Yedek bilgi paneli: YouTube'un arayuzu dolmazsa baslik, kanal, aciklama ve onerileri biz ciziyoruz ----
+  var T6 = '@T6@', T7 = '@T7@', T8 = '@T8@';
+  var info = { id: null, data: null, yukleniyor: false, eksik: 0, acik: false, kok: null, ust: null, alt: null, yan: null, bant: null };
+  function grab(text, name) {
+    var from = 0;
+    while (true) {
+      var p = text.indexOf(name, from);
+      if (p < 0) return null;
+      var q = p + name.length;
+      while (q < text.length && /[\s"'\]]/.test(text[q])) q++;
+      if (text[q] !== '=') { from = q; continue; }
+      q++;
+      while (q < text.length && /\s/.test(text[q])) q++;
+      if (text[q] !== '{') { from = q; continue; }
+      var d = 0, s = false, e = false, i = q;
+      for (; i < text.length; i++) {
+        var c = text[i];
+        if (s) { if (e) e = false; else if (c === '\\') e = true; else if (c === '"') s = false; continue; }
+        if (c === '"') s = true; else if (c === '{') d++; else if (c === '}') { d--; if (d === 0) break; }
+      }
+      try { return JSON.parse(text.slice(q, i + 1)); } catch (x) { from = q; }
+    }
+  }
+  function txt(o) {
+    if (!o) return '';
+)JS"
+        LR"JS(    if (typeof o === 'string') return o;
+    if (o.simpleText) return o.simpleText;
+    if (o.content) return o.content;
+    if (o.runs) return o.runs.map(function (r) { return r.text || ''; }).join('');
+    return '';
+  }
+  function find(o, key, depth) {
+    if (!o || typeof o !== 'object' || (depth || 0) > 40) return null;
+    if (Object.prototype.hasOwnProperty.call(o, key)) return o[key];
+    for (var k in o) { var r = find(o[k], key, (depth || 0) + 1); if (r) return r; }
+    return null;
+  }
+  function lastThumb(t) { var a = t && t.thumbnails; return a && a.length ? a[a.length - 1].url : ''; }
+  function collect(o, out, seen, depth) {
+    if (!o || typeof o !== 'object' || depth > 40 || out.length >= 24) return;
+    if (Array.isArray(o)) { for (var i = 0; i < o.length; i++) collect(o[i], out, seen, depth + 1); return; }
+    for (var k in o) {
+      var r = o[k], v = null;
+      if (k === 'compactVideoRenderer' || k === 'videoRenderer') {
+        v = { id: r.videoId, title: txt(r.title), ch: txt(r.longBylineText || r.shortBylineText), meta: txt(r.shortViewCountText || r.viewCountText), dur: txt(r.lengthText), img: 'https://i.ytimg.com/vi/' + r.videoId + '/mqdefault.jpg' };
+        var pub = txt(r.publishedTimeText); if (pub) v.meta += (v.meta ? ' • ' : '') + pub;
+      } else if (k === 'lockupViewModel' && r.contentType !== 'LOCKUP_CONTENT_TYPE_PLAYLIST') {
+        var md = r.metadata && r.metadata.lockupMetadataViewModel, rows = find(md, 'metadataRows') || [], lines = [];
+        rows.forEach(function (row) { var ps = (row.metadataParts || []).map(function (p) { return txt(p.text); }).filter(Boolean); if (ps.length) lines.push(ps.join(' • ')); });
+        var badge = find(r.contentImage, 'thumbnailBadgeViewModel');
+        v = { id: r.contentId, title: md ? txt(md.title) : '', ch: lines[0] || '', meta: lines.slice(1).join(' • '), dur: badge ? txt(badge.text) : '', img: 'https://i.ytimg.com/vi/' + r.contentId + '/mqdefault.jpg' };
+      }
+      if (v) { if (v.id && /^[\w-]{11}$/.test(v.id) && v.title && !seen[v.id]) { seen[v.id] = 1; out.push(v); } continue; }
+      collect(r, out, seen, depth + 1);
+    }
+  }
+  function parse(id, init, player) {
+    var d = { id: id, title: '', views: '', date: '', ch: '', chUrl: '', subs: '', avatar: '', desc: '', likes: '', related: [] };
+    var vd = player && player.videoDetails;
+    if (vd && vd.videoId === id) { d.title = vd.title || ''; d.ch = vd.author || ''; d.desc = vd.shortDescription || ''; }
+    if (init) {
+      var p = find(init, 'videoPrimaryInfoRenderer');
+      if (p) {
+        d.title = txt(p.title) || d.title;
+        var vc = find(p, 'videoViewCountRenderer'); if (vc) d.views = txt(vc.viewCount) || txt(vc.shortViewCount);
+        d.date = txt(p.relativeDateText) || txt(p.dateText);
+      }
+      var o = find(init, 'videoOwnerRenderer');
+      if (o) {
+        d.ch = txt(o.title) || d.ch; d.subs = txt(o.subscriberCountText); d.avatar = lastThumb(o.thumbnail);
+        var be = o.navigationEndpoint && o.navigationEndpoint.browseEndpoint; if (be) d.chUrl = be.canonicalBaseUrl || ('/channel/' + be.browseId);
+      }
+      var s = find(init, 'videoSecondaryInfoRenderer');
+      if (s) { var de = txt(s.attributedDescription) || txt(s.description); if (de) d.desc = de; }
+      var lk = find(init, 'likeButtonViewModel'); if (lk) d.likes = txt(find(lk, 'title'));
+      var sec = find(init, 'secondaryResults');
+      collect(sec || {}, d.related, {}, 0);
+    }
+    return d;
+  }
+  function load(id) {
+    info.id = id; info.data = null;
+    var i0 = window.ytInitialData, p0 = window.ytInitialPlayerResponse;
+    var ok = p0 && p0.videoDetails && p0.videoDetails.videoId === id;
+    var curId = i0 && find(i0, 'currentVideoEndpoint'); curId = curId && curId.watchEndpoint && curId.watchEndpoint.videoId;
+    if (ok && (!curId || curId === id)) { info.data = parse(id, i0, p0); draw2(); return; }
+    if (info.yukleniyor) return;
+)JS"
+        LR"JS(    info.yukleniyor = true;
+    fetch('/watch?v=' + id, { credentials: 'omit' }).then(function (r) { return r.text(); }).then(function (t) {
+      info.yukleniyor = false;
+      if (info.id !== id) return;
+      info.data = parse(id, grab(t, 'ytInitialData'), grab(t, 'ytInitialPlayerResponse'));
+      draw2();
+    }, function () { info.yukleniyor = false; });
+  }
+  function realTitle() {
+    var h = document.querySelector('ytd-watch-metadata #title h1') || document.querySelector('#above-the-fold #title h1') || document.querySelector('h1.ytd-watch-metadata');
+    return !!(h && h.textContent.replace(/\s+/g, '').length && h.getBoundingClientRect().height > 0);
+  }
+  var CSS = 'html.meros-yt-yedek #cinematics,html.meros-yt-yedek #cinematics-container,html.meros-yt-yedek #cinematic-container{display:none!important}' +
+    '.meros-yt-k{position:absolute;left:0;top:0;width:0;height:0;z-index:2147482000;font-family:Roboto,Arial,sans-serif;color:#0f0f0f}' +
+    '.meros-yt-k a{color:inherit;text-decoration:none}' +
+    '.meros-yt-ust{position:fixed;left:0;right:0;top:0;height:56px;background:#fff;display:flex;align-items:center;gap:16px;padding:0 16px;z-index:2147482500}' +
+    '.meros-yt-logo{display:flex;align-items:center;gap:4px;font-weight:700;font-size:19px;letter-spacing:-0.5px;cursor:pointer;color:#0f0f0f}' +
+    '.meros-yt-logo b{display:inline-block;width:28px;height:20px;border-radius:5px;background:#f00;color:#fff;font-size:11px;line-height:20px;text-align:center}' +
+    '.meros-yt-ara{flex:1;max-width:640px;margin:0 auto;display:flex}' +
+    '.meros-yt-ara input{flex:1;height:38px;border:1px solid #ccc;border-right:0;border-radius:20px 0 0 20px;padding:0 16px;font-size:15px;outline:none;background:#fff;color:#0f0f0f}' +
+    '.meros-yt-ara button{width:64px;height:40px;border:1px solid #ccc;border-radius:0 20px 20px 0;background:#f8f8f8;cursor:pointer;font-size:16px}' +
+    '.meros-yt-bant{position:absolute;background:#fff}' +
+    '.meros-yt-alt,.meros-yt-yan{position:absolute;background:#fff}' +
+    '.meros-yt-baslik{font-size:20px;font-weight:700;line-height:28px;margin:0 0 10px}' +
+    '.meros-yt-kanal{display:flex;align-items:center;gap:12px;margin-bottom:12px}' +
+    '.meros-yt-kanal img{width:40px;height:40px;border-radius:50%;background:#eee}' +
+    '.meros-yt-kanal .ad{font-weight:600;font-size:16px}.meros-yt-kanal .ab{font-size:12px;color:#606060}' +
+    '.meros-yt-begen{margin-left:auto;background:#f2f2f2;border-radius:18px;padding:8px 16px;font-size:14px;font-weight:600}' +
+    '.meros-yt-aciklama{background:#f2f2f2;border-radius:12px;padding:12px;font-size:14px;line-height:20px;white-space:pre-wrap;word-wrap:break-word}' +
+    '.meros-yt-aciklama .ist{font-weight:600;margin-bottom:4px;white-space:normal}' +
+    '.meros-yt-aciklama .dg{font-weight:600;cursor:pointer;margin-top:6px;white-space:normal}' +
+    '.meros-yt-oneri{display:flex;gap:8px;margin-bottom:8px;cursor:pointer}' +
+    '.meros-yt-oneri .res{position:relative;flex:0 0 168px;width:168px;height:94px;border-radius:8px;overflow:hidden;background:#e5e5e5}' +
+    '.meros-yt-oneri .res img{width:168px;height:94px;display:block}' +
+    '.meros-yt-oneri .sure{position:absolute;right:4px;bottom:4px;background:rgba(0,0,0,.8);color:#fff;font-size:12px;font-weight:600;padding:1px 4px;border-radius:4px}' +
+    '.meros-yt-oneri .yz{flex:1;min-width:0}' +
+    '.meros-yt-oneri .ba{font-size:14px;font-weight:600;line-height:20px;max-height:40px;overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical}' +
+    '.meros-yt-oneri .mt{font-size:12px;color:#606060;line-height:18px}';
+  function ensureRoot() {
+    if (info.kok && document.body.contains(info.kok)) return;
+    if (!document.getElementById('meros-yt-stil')) { var st = el('style'); st.id = 'meros-yt-stil'; st.textContent = CSS; (document.head || document.documentElement).appendChild(st); }
+)JS"
+        LR"JS(    info.kok = el('div'); info.kok.className = 'meros-yt-k';
+    info.ust = el('div'); info.ust.className = 'meros-yt-ust';
+    var logo = el('div'); logo.className = 'meros-yt-logo'; var b = el('b', '', '▶'); logo.appendChild(b); logo.appendChild(document.createTextNode('YouTube'));
+    logo.addEventListener('click', function () { location.href = '/'; });
+    var f = el('form'); f.className = 'meros-yt-ara';
+    var inp = el('input'); inp.type = 'text'; inp.name = 'search_query'; inp.placeholder = T8;
+    var bt = el('button', '', '🔍'); bt.type = 'submit';
+    f.appendChild(inp); f.appendChild(bt);
+    f.addEventListener('submit', function (e) { e.preventDefault(); var q = inp.value.trim(); if (q) location.href = '/results?search_query=' + encodeURIComponent(q); });
+    info.ust.appendChild(logo); info.ust.appendChild(f);
+    info.bant = el('div'); info.bant.className = 'meros-yt-bant';
+    info.alt = el('div'); info.alt.className = 'meros-yt-alt';
+    info.yan = el('div'); info.yan.className = 'meros-yt-yan';
+    info.kok.appendChild(info.bant); info.kok.appendChild(info.alt); info.kok.appendChild(info.yan); info.kok.appendChild(info.ust);
+    document.body.appendChild(info.kok);
+  }
+  function draw2() {
+    var d = info.data;
+    if (!info.acik || !d) return;
+    ensureRoot();
+    var a = info.alt; a.textContent = '';
+    a.appendChild(el('h1', '', d.title)).className = 'meros-yt-baslik';
+    var k = el('div'); k.className = 'meros-yt-kanal';
+    if (d.avatar) { var im = el('img'); im.src = d.avatar; k.appendChild(im); }
+    var kn = el('div'); var ad = el('a', '', d.ch); ad.className = 'ad'; if (d.chUrl) ad.href = d.chUrl; kn.appendChild(ad);
+    if (d.subs) { var ab = el('div', '', d.subs); ab.className = 'ab'; kn.appendChild(ab); }
+    k.appendChild(kn);
+    if (d.likes) { var lk = el('div', '', '👍 ' + d.likes); lk.className = 'meros-yt-begen'; k.appendChild(lk); }
+    a.appendChild(k);
+    var ac = el('div'); ac.className = 'meros-yt-aciklama';
+    var ist = [d.views, d.date].filter(Boolean).join('  ');
+    if (ist) { var i1 = el('div', '', ist); i1.className = 'ist'; ac.appendChild(i1); }
+    var kisa = d.desc.length > 300 || d.desc.split('\n').length > 4;
+    var tx = el('div', '', kisa && !info.genis ? d.desc.split('\n').slice(0, 4).join('\n').slice(0, 300) + '…' : d.desc);
+    ac.appendChild(tx);
+    if (kisa) {
+      var dg = el('div', '', info.genis ? T7 : T6); dg.className = 'dg';
+      dg.addEventListener('click', function () { info.genis = !info.genis; draw2(); });
+      ac.appendChild(dg);
+    }
+    if (d.desc || ist) a.appendChild(ac);
+    var y = info.yan; y.textContent = '';
+    d.related.forEach(function (r) {
+      var o = el('a'); o.className = 'meros-yt-oneri'; o.href = '/watch?v=' + r.id;
+      var res = el('div'); res.className = 'res';
+      if (r.img) { var im2 = el('img'); im2.src = r.img; res.appendChild(im2); }
+      if (r.dur) { var su = el('span', '', r.dur); su.className = 'sure'; res.appendChild(su); }
+      var yz = el('div'); yz.className = 'yz';
+      var ba = el('div', '', r.title); ba.className = 'ba'; yz.appendChild(ba);
+      if (r.ch) { var c1 = el('div', '', r.ch); c1.className = 'mt'; yz.appendChild(c1); }
+      if (r.meta) { var c2 = el('div', '', r.meta); c2.className = 'mt'; yz.appendChild(c2); }
+      o.appendChild(res); o.appendChild(yz); y.appendChild(o);
+    });
+    place();
+  }
+  function place() {
+    if (!info.acik || !info.kok) return;
+    var h = host(); if (!h) return;
+    var r = h.getBoundingClientRect(), sx = window.scrollX || 0, sy = window.scrollY || 0;
+    var vw = document.documentElement.clientWidth || window.innerWidth, L = r.left + sx, T = r.top + sy, W = r.width;
+    var yanW = Math.min(402, vw - (r.right + 24) - 16), yanSag = yanW >= 300;
+    var vh = window.innerHeight || 800;
+)JS"
+        LR"JS(    info.bant.style.cssText = 'left:0;top:56px;width:' + vw + 'px;height:' + Math.max(0, T - 56) + 'px';
+    info.alt.style.cssText = 'left:' + L + 'px;top:' + (T + r.height + 12) + 'px;width:' + W + 'px;padding-bottom:24px';
+    if (yanSag) info.yan.style.cssText = 'left:' + (r.right + sx + 24) + 'px;top:56px;width:' + yanW + 'px;padding-top:' + Math.max(0, T - 56) + 'px;min-height:' + (vh + T) + 'px';
+    else info.yan.style.cssText = 'left:' + L + 'px;top:' + (T + r.height + 12 + info.alt.offsetHeight + 12) + 'px;width:' + W + 'px';
+    info.alt.style.minHeight = vh + 'px';
+  }
+  function infoTick(id) {
+    if (!id) {
+      if (info.acik) { info.acik = false; document.documentElement.classList.remove('meros-yt-yedek'); if (info.kok && info.kok.parentNode) info.kok.parentNode.removeChild(info.kok); info.kok = null; }
+      info.eksik = 0; return;
+    }
+    if (info.acik && realTitle()) {
+      // YouTube'un kendi arayuzu sonradan doldu: yedek paneli kaldir
+      info.acik = false; info.eksik = 0; document.documentElement.classList.remove('meros-yt-yedek');
+      if (info.kok && info.kok.parentNode) info.kok.parentNode.removeChild(info.kok); info.kok = null;
+      return;
+    }
+    if (!info.acik) {
+      if (realTitle()) { info.eksik = 0; return; }
+      if (++info.eksik < 3) return;
+      info.acik = true;
+      document.documentElement.classList.add('meros-yt-yedek');
+    }
+    if (info.id !== id) { info.genis = false; load(id); }
+    else if (!info.data && !info.yukleniyor) load(id);
+    else place();
   }
   setInterval(tick, 700);
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', tick); else tick();
@@ -538,7 +765,7 @@ std::wstring YouTubeHybridScript(bool tr) {
         size_t p = js.find(k);
         if (p != std::wstring::npos) js.replace(p, k.size(), val);
     };
-    rep(L"@T1@", t1); rep(L"@T2@", t2); rep(L"@T3@", t3); rep(L"@T4@", t4); rep(L"@T5@", t5);
+    rep(L"@T1@", t1); rep(L"@T2@", t2); rep(L"@T3@", t3); rep(L"@T4@", t4); rep(L"@T5@", t5); rep(L"@T6@", t6); rep(L"@T7@", t7); rep(L"@T8@", t8);
     return js;
 }
 
