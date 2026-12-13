@@ -129,7 +129,7 @@ URL ──► [Network] WinHTTP + SChannel (HTTP/2, gzip, TLS 1.2/1.3) ──►
 | `src/i18n.*` | Turkish / English UI |
 | `src/main.cpp` | Window, tabs, tab threads (event loop, hang watchdog), navigation, forms, security policies |
 
-### Tab isolation: a frozen tab does not freeze the browser
+### Tab isolation(sandbox): a frozen tab does not freeze the browser
 
 Each tab's page lives on **its own thread**. DOM, style computation, merJS and layout run only there. The UI thread (window, tab strip, address bar, painting, scrolling) never waits on a tab:
 
