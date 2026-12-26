@@ -501,119 +501,13 @@ std::wstring MessagePage(const std::wstring& title, const std::wstring& msg, con
            L"</p><div class=kart style='margin:0'><p class=u>" + HtmlEscape(url) + L"</p>" + extra + L"</div></div></body></html>";
 }
 
-// ---------------- about:update (Chrome'daki "Hakkinda" sayfasi gibi) ----------------
-static std::wstring MB(uint64_t b) { wchar_t s[32]; swprintf(s, 32, L"%.1f MB", double(b) / (1024.0 * 1024.0)); return s; }
-static std::wstring NotesHtml(const std::wstring& md) {
-    // kucuk markdown: # baslik, - madde, **kalin**; geri kalan duz metin (HTML kacisli)
-    std::wstring out, line;
-    bool inList = false;
-    auto inl = [](std::wstring t) {
-        std::wstring e = HtmlEscape(t), r;
-        bool b = false;
-        for (size_t i = 0; i < e.size(); i++) {
-            if (e[i] == L'*' && i + 1 < e.size() && e[i + 1] == L'*') { r += b ? L"</b>" : L"<b>"; b = !b; i++; }
-            else r += e[i];
-        }
-        if (b) r += L"</b>";
-        return r;
-    };
-    auto flush = [&](const std::wstring& l0) {
-        std::wstring l = Trim(l0);
-        bool item = StartsWith(l, L"- ") || StartsWith(l, L"* ");
-        if (item && !inList) { out += L"<ul>"; inList = true; }
-        if (!item && inList) { out += L"</ul>"; inList = false; }
-        if (l.empty()) return;
-        if (item) out += L"<li>" + inl(l.substr(2)) + L"</li>";
-        else if (l[0] == L'#') { size_t k = l.find_first_not_of(L'#'); out += L"<h3>" + inl(Trim(l.substr(k == std::wstring::npos ? l.size() : k))) + L"</h3>"; }
-        else out += L"<p>" + inl(l) + L"</p>";
-    };
-    for (wchar_t c : md.substr(0, 20000)) { if (c == L'\n') { flush(line); line.clear(); } else if (c != L'\r') line += c; }
-    flush(line);
-    if (inList) out += L"</ul>";
-    return out;
-}
-
+// ---------------- about:update (Chrome'daki "Hakkinda" sayfasi gibi; ortak kod: updater_common.cpp) ----------------
 std::wstring UpdatePage(const std::wstring& query) {
-    auto TT = [](const wchar_t* a, const wchar_t* b) { return std::wstring(T(a, b)); };
-    using namespace upd;
-    if (query.find(L"check") != std::wstring::npos) CheckAsync(false);
-    else if (query.find(L"install") != std::wstring::npos) InstallAsync();
-    else if (query.find(L"restart") != std::wstring::npos) {
+    if (query.find(L"restart") != std::wstring::npos) {
         PostUi([]() { if (upd::Restart()) PostMessageW(g_frame, WM_CLOSE, 0, 0); });
     }
-    Status s = Get();
-    // ilk ziyaret ya da 10 dakikadan eski sonuc: kendiliginden denetle
-    if (query.empty() && (s.state == State::Idle || ((s.state == State::UpToDate || s.state == State::Error) && double(GetTickCount64()) - s.checkedAt > 600000))) {
-        CheckAsync(false);
-        s = Get();
-    }
-    bool live = s.state == State::Checking || s.state == State::Downloading;
-    std::wstring css =
-        L"<style>body{margin:0;background:#0f1117;color:#e8eaf0;font-family:'Segoe UI',sans-serif}"
-        L".u{max-width:720px;margin:0 auto;padding:56px 28px}"
-        L".bas{display:flex;align-items:center;gap:18px;margin-bottom:28px}"
-        L".logo{width:64px;height:64px;border-radius:16px;background:linear-gradient(135deg,#5b6cff,#a855f7);display:flex;align-items:center;justify-content:center;font-size:34px;font-weight:700;color:#fff}"
-        L"h1{font-size:28px;margin:0;font-weight:600}.alt{color:#9aa1ad;margin:4px 0 0}"
-        L".kart{background:#181b23;border:1px solid #262a35;border-radius:14px;padding:22px 24px;margin-top:16px}"
-        L".dur{display:flex;align-items:center;gap:14px;font-size:17px}.ik{width:34px;height:34px;border-radius:50%;display:flex;align-items:center;justify-content:center;font-size:19px;flex:none}"
-        L".ok{background:#123522;color:#4ade80}.yeni{background:#1d2a55;color:#8ea6ff}.uyari{background:#3a2a12;color:#fbbf24}.bekle{background:#262a35;color:#cbd5e1}"
-        L".dugme{display:inline-block;background:#5b6cff;color:#fff;text-decoration:none;padding:10px 22px;border-radius:22px;font-weight:600;margin-top:16px}"
-        L".ikinci{display:inline-block;color:#8ea6ff;text-decoration:none;padding:10px 12px;margin-top:16px}"
-        L".cubuk{height:8px;background:#262a35;border-radius:4px;margin-top:16px;overflow:hidden}.dolu{height:8px;background:#5b6cff;border-radius:4px}"
-        L".not{color:#cbd5e1;font-size:14px;line-height:1.55}.not h3{font-size:15px;margin:14px 0 6px;color:#e8eaf0}.not ul{margin:6px 0;padding-left:22px}"
-        L".kucuk{color:#7b8291;font-size:13px;margin-top:10px}</style>";
-    std::wstring h = L"<html><head><title>" + TT(L"merOS Shield Hakkında", L"About merOS Shield") + L"</title>";
-    if (live) h += L"<meta http-equiv=refresh content=\"1;url=about:update\">";
-    h += css + L"</head><body><div class=u><div class=bas><div class=logo>M</div><div><h1>merOS Shield</h1><p class=alt>" +
-         TT(L"Sürüm ", L"Version ") + HtmlEscape(s.current) + L" (64 bit) · MerEngine + merJS</p></div></div><div class=kart>";
-    auto row = [&](const wchar_t* cls, const wchar_t* icon, const std::wstring& text) {
-        h += std::wstring(L"<div class=dur><div class='ik ") + cls + L"'>" + icon + L"</div><div>" + text + L"</div></div>";
-    };
-    switch (s.state) {
-    case State::Idle:
-    case State::Checking:
-        row(L"bekle", L"⟳", TT(L"Güncellemeler denetleniyor…", L"Checking for updates…"));
-        break;
-    case State::UpToDate:
-        row(L"ok", L"✓", TT(L"merOS Shield güncel", L"merOS Shield is up to date"));
-        h += L"<div class=kucuk>" + TT(L"Son sürüm: ", L"Latest release: ") + HtmlEscape(s.latest.empty() ? s.current : s.latest) + L"</div>";
-        h += L"<a class=ikinci href='about:update?check'>" + TT(L"Tekrar denetle", L"Check again") + L"</a>";
-        break;
-    case State::Available:
-        row(L"yeni", L"↑", std::wstring(TT(L"Yeni sürüm hazır: ", L"Update available: ")) + L"<b>" + HtmlEscape(s.latest) + L"</b>" +
-            (s.published.empty() ? L"" : L" <span class=alt>· " + HtmlEscape(s.published) + L"</span>"));
-        if (s.error.empty()) {
-            h += L"<a class=dugme href='about:update?install'>" + TT(L"Şimdi güncelle", L"Update now") + L"</a>";
-            if (s.assetSize) h += L"<span class=kucuk style='margin-left:12px'>" + HtmlEscape(s.assetName) + L" · " + MB(s.assetSize) + L"</span>";
-        } else h += L"<div class=kucuk>" + HtmlEscape(s.error) + L"</div>";
-        if (!s.releaseUrl.empty()) h += L"<a class=ikinci href='" + HtmlEscape(s.releaseUrl) + L"'>" + TT(L"Sürüm sayfası", L"Release page") + L"</a>";
-        break;
-    case State::Downloading: {
-        int pct = s.total ? int(std::min<uint64_t>(100, s.got * 100 / s.total)) : 0;
-        row(L"yeni", L"↓", std::wstring(TT(L"Güncelleme indiriliyor… ", L"Downloading update… ")) + (s.total ? std::to_wstring(pct) + L"%" : L""));
-        h += L"<div class=cubuk><div class=dolu style='width:" + std::to_wstring(s.total ? pct : 8) + L"%'></div></div>";
-        h += L"<div class=kucuk>" + MB(s.got) + (s.total ? L" / " + MB(s.total) : L"") + L"</div>";
-        break;
-    }
-    case State::Ready:
-        row(L"ok", L"✓", TT(L"Güncelleme yüklendi. Bitirmek için merOS Shield'ı yeniden başlatın.", L"Update installed. Relaunch merOS Shield to finish."));
-        h += L"<a class=dugme href='about:update?restart'>" + TT(L"Yeniden başlat", L"Relaunch") + L"</a>";
-        break;
-    case State::Error:
-        row(L"uyari", L"!", TT(L"Güncelleme denetlenemedi", L"Couldn't check for updates"));
-        h += L"<div class=kucuk>" + HtmlEscape(s.error) + L"</div>";
-        h += L"<a class=ikinci href='about:update?check'>" + TT(L"Tekrar dene", L"Try again") + L"</a>";
-        break;
-    }
-    h += L"</div>";
-    if ((s.state == State::Available || s.state == State::Downloading || s.state == State::Ready) && !s.notes.empty())
-        h += std::wstring(L"<div class=kart><div class=alt style='margin:0 0 6px'>") + TT(L"Bu sürümde yenilikler", L"What's new") +
-             (s.releaseName.empty() ? L"" : L" — " + HtmlEscape(s.releaseName)) + L"</div><div class=not>" + NotesHtml(s.notes) + L"</div></div>";
-    h += std::wstring(L"<div class=kucuk style='margin-top:22px'>") + TT(L"Güncellemeler GitHub Releases'tan alınır: ", L"Updates come from GitHub Releases: ") +
-         L"<a style='color:#8ea6ff' href='https://github.com/" + HtmlEscape(s.repo) + L"/releases'>github.com/" + HtmlEscape(s.repo) + L"</a>. " +
-         TT(L"İndirilen dosya GitHub'daki SHA-256 özetiyle doğrulanır.", L"The download is verified against GitHub's SHA-256 digest.") + L"</div>";
-    h += L"</div></body></html>";
-    return h;
+    upd::HandleQuery(query);
+    return upd::PageHtml(i18n::GetCurrentLanguage() == i18n::Language::Turkish, false);
 }
 
 std::wstring InternalPage(const std::wstring& url) {
