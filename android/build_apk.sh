@@ -12,5 +12,5 @@ python3 -m ziglang c++ -target aarch64-linux-android -shared -fPIC -O2 -Wl,--gc-
 llvm-strip --strip-unneeded $W/libmeros.so
 (cd android/tools && python3 classes.py $W/classes.dex)
 mkdir -p $W/res && python3 android/tools/icon.py $W/res
-python3 android/tools/apkbuild.py $W/merOS-Shield-0.6-deneysel.apk android/AndroidManifest.xml $W/classes.dex $W/libmeros.so \
+python3 android/tools/apkbuild.py $W/merOS-Shield.apk android/AndroidManifest.xml $W/classes.dex $W/libmeros.so \
   android/keys/debug_key.pem android/keys/debug_cert.der $W/res

@@ -7,7 +7,7 @@ OUT=${OUT:-/home/claude/android/obj}
 mkdir -p $OUT
 CXX="python3 -m ziglang c++ -target aarch64-linux-android"
 FLAGS="-std=c++17 -O2 -fPIC -fexceptions -ffunction-sections -fdata-sections -w -DMEROS_ANDROID -DNOMINMAX -Isrc/js -Isrc -Iandroid/jni/shim -Iandroid/jni"
-SRCS="src/url.cpp src/html.cpp src/dom.cpp src/css.cpp src/style.cpp src/layout.cpp src/json.cpp src/youtube.cpp
+SRCS="src/url.cpp src/html.cpp src/dom.cpp src/css.cpp src/style.cpp src/layout.cpp src/json.cpp src/youtube.cpp src/updater_common.cpp src/ws_core.cpp
  src/js/js_builtins.cpp src/js/js_builtins2.cpp src/js/js_dom.cpp src/js/js_interp.cpp src/js/js_parser.cpp src/js/js_runtime.cpp
  src/media/mp4.cpp src/media/yt_stream.cpp $EXTRA"
 pids=()

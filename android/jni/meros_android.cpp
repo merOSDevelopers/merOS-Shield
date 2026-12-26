@@ -32,6 +32,9 @@
 #include "util.h"
 #include "youtube.h"
 #include "platform_android.h"
+#include "updater.h"
+#include "ws_core.h"
+#include "version.h"
 
 using namespace mer;
 
@@ -61,7 +64,8 @@ FetchResult Fetch(const std::wstring& url, size_t maxBytes, const std::atomic<in
     if (!o.userAgent.empty()) hdr += L"User-Agent: " + o.userAgent + L"\r\n";
     if (!o.contentType.empty()) hdr += L"Content-Type: " + o.contentType + L"\r\n";
     if (!o.referer.empty()) hdr += L"Referer: " + o.referer + L"\r\n";
-    int st = android::HttpRequest(url, o.method, hdr, o.body, maxBytes, r.body, r.finalUrl, r.contentType, r.truncated);
+    int st = android::HttpRequest(url, o.method, hdr, o.body, maxBytes, r.body, r.finalUrl, r.contentType, r.truncated,
+                                  o.progress ? &o.progress : nullptr);
     r.status = DWORD(st);
     r.ok = st > 0;
     if (r.finalUrl.empty()) r.finalUrl = url;
@@ -103,13 +107,64 @@ FetchOptions SubresourceOpts(const std::wstring& docUrl, const std::wstring& tar
 
 std::wstring NetErrorText(DWORD err) { return L"Bağlantı kurulamadı (" + std::to_wstring(err) + L")"; }
 
-// WebSocket: Android surumunde henuz ag katmani yok -> baglanti hata ile kapanir (JS 'error' + 'close' 1006)
-struct WsConn {};
-WsOpenResult WsOpen(const std::wstring&, const std::wstring&, const std::wstring&, const std::wstring&) { WsOpenResult r; r.error = 1; return r; }
-int WsReceive(WsConn&, std::string&, bool&, int&, std::string&) { return -1; }
-bool WsSend(WsConn&, const std::string&, bool) { return false; }
-void WsClose(WsConn&, int, const std::string&) {}
-void WsAbort(WsConn&) {}
+// WebSocket: Java soketi/TLS (ui_android.cpp) uzerinde platformdan bagimsiz RFC 6455 cekirdegi (src/ws_core.cpp)
+namespace {
+struct JTransport : wscore::Transport {
+    std::shared_ptr<android::JSock> s;
+    int Read(char* buf, int n) override { return android::SockRead(*s, buf, n); }
+    bool Write(const char* d, size_t n) override { return android::SockWrite(*s, d, n); }
+    void Close() override { android::SockClose(*s); }
+};
+}
+struct WsConn { std::unique_ptr<wscore::Conn> c; };
+
+WsOpenResult WsOpen(const std::wstring& url, const std::wstring& protocols, const std::wstring& origin, const std::wstring& extraHeaders) {
+    WsOpenResult r;
+    std::wstring hu = url, lu = ToLower(url);
+    if (StartsWith(lu, L"wss://")) hu = L"https://" + url.substr(6);
+    else if (StartsWith(lu, L"ws://")) hu = L"http://" + url.substr(5);
+    Url u = ParseUrl(hu);
+    if (!u.ok || (u.scheme != L"http" && u.scheme != L"https") || u.host.empty()) { r.error = 1; return r; }
+    bool tls = u.IsSecure();
+    int port = u.port ? u.port : (tls ? 443 : 80);
+    std::wstring err;
+    auto sock = android::SockConnect(u.host, port, tls, 15000, err);
+    if (!sock) { r.error = 2; return r; }
+    auto t = std::make_unique<JTransport>();
+    t->s = sock;
+    std::wstring hostHdr = u.host + ((tls && port == 443) || (!tls && port == 80) ? L"" : L":" + std::to_wstring(port));
+    std::string left;
+    wscore::HandshakeResult h = wscore::Handshake(*t, ToUtf8(hostHdr), ToUtf8(u.path.empty() ? std::wstring(L"/") : u.path), ToUtf8(protocols),
+                                                  ToUtf8(origin), ToUtf8(extraHeaders), left);
+    r.status = DWORD(h.status);
+    if (!h.ok) { t->Close(); r.error = 3; return r; }
+    android::SockSetTimeout(*sock, 0);   // acik baglantida iletiler arasi bekleme sinirsiz
+    r.protocol = FromUtf8(reinterpret_cast<const uint8_t*>(h.protocol.data()), h.protocol.size());
+    auto c = std::make_shared<WsConn>();
+    c->c = std::make_unique<wscore::Conn>(std::move(t), std::move(left));
+    r.conn = c;
+    return r;
+}
+int WsReceive(WsConn& c, std::string& data, bool& binary, int& code, std::string& reason) { return c.c ? c.c->Receive(data, binary, code, reason) : -1; }
+bool WsSend(WsConn& c, const std::string& data, bool binary) { return c.c && c.c->Send(data, binary); }
+void WsClose(WsConn& c, int code, const std::string& reason) { if (c.c) c.c->Close(code, reason); }
+void WsAbort(WsConn& c) { if (c.c) c.c->Abort(); }
+
+// ---------------- Guncelleme (GitHub Releases) - Android platform kismi ----------------
+namespace upd {
+namespace platform {
+std::wstring RepoSetting(const std::wstring& fallback) { return fallback; }
+void Cleanup() {}
+const wchar_t* AssetSuffix() { return L".apk"; }
+bool ValidPackage(const std::string& body, std::wstring& err) {
+    // APK = ZIP: "PK\x03\x04" ile baslar
+    if (body.size() < 64 * 1024 || body[0] != 'P' || body[1] != 'K' || body[2] != 3 || body[3] != 4) { err = L"İndirilen dosya geçerli bir Android paketi (APK) değil."; return false; }
+    return true;
+}
+bool Install(const std::string& body, const std::wstring& name, std::wstring& err) { return android::InstallApk(body, name, err); }
+bool Restart() { std::wstring err; return android::OpenApkInstaller(err); }
+} // namespace platform
+} // namespace upd
 
 } // namespace mer
 
@@ -252,6 +307,9 @@ struct Page {
     long long handle = 0;
     std::wstring url, base, title, source, fileDir;
     bool secure = false, internal = false, js = true, ytLite = false;
+    bool updPage = false;          // about:update: durum degistikce yerinde yeniden cizilir
+    double updDue = 0;
+    std::wstring updHtml;
     std::unique_ptr<Document> doc;
     std::vector<Style> styles;
     std::map<std::wstring, std::wstring> cssCache;
@@ -683,9 +741,28 @@ void FocusField(Page& p, Node* c) {
     android::PageFocusInput(p.handle, value, area, type, ph);
 }
 
+void RefreshUpdatePage(Page& p, bool force);
+void ReplaceInternal(Page& p, const std::wstring& html);
+void DataAction(const std::wstring& lurl);
+std::wstring BookmarksPage();
+std::wstring HistoryPage();
+
 void LinkHref(Page& p, const std::wstring& href) {
     std::wstring h = Trim(href);
     std::wstring lh = ToLower(h);
+    if (p.internal && (StartsWith(lh, L"about:bookmarks?") || StartsWith(lh, L"about:history?"))) {   // silme/temizleme: yerinde, gecmise eklenmeden
+        DataAction(lh);
+        ReplaceInternal(p, StartsWith(lh, L"about:bookmarks") ? BookmarksPage() : HistoryPage());
+        if (lh.find(L"cerezler") != std::wstring::npos) android::ShowToast(L"Çerezler ve oturumlar silindi");
+        return;
+    }
+    if (p.updPage && StartsWith(lh, L"about:update?")) {   // eylem: sayfa yerinde guncellenir, gecmise eklenmez
+        std::wstring query = lh.substr(13);
+        if (query.find(L"restart") != std::wstring::npos) upd::Restart();
+        upd::HandleQuery(query);
+        RefreshUpdatePage(p, true);
+        return;
+    }
     if (StartsWith(lh, L"meros-yt-play:")) {
         std::wstring target;
         if (p.ytLite && YouTubeExternalTarget(h, target))
@@ -805,6 +882,181 @@ std::wstring MessagePage(const std::wstring& title, const std::wstring& msg, con
            L"</p><div class=u>" + HtmlEscape(url) + L"</div><br><a class=b href=\"" + HtmlEscape(url) + L"\">Tekrar dene</a></div></body></html>";
 }
 
+long long _wtoll_safe(const std::wstring& s) { long long v = 0; for (wchar_t c : s) { if (c < L'0' || c > L'9') break; v = v * 10 + (c - L'0'); if (v > (1LL << 53)) break; } return v; }
+
+// ---------------- Yer imleri + gecmis (uygulama klasorunde, duz metin) ----------------
+struct SavedItem { std::wstring url, title; long long t = 0; };
+std::mutex g_dataMu;
+std::wstring g_dataDir;
+std::vector<SavedItem> g_bookmarks, g_historyItems;
+bool g_dataLoaded = false;
+
+std::string DataPath(const char* name) { return ToUtf8(g_dataDir) + "/" + name; }
+
+long long WallMs() {
+    return (long long)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
+std::wstring Clean(const std::wstring& s) {   // sekme/satir sonu alan ayiricisi oldugu icin temizlenir
+    std::wstring r;
+    for (wchar_t c : s) r += (c == L'\t' || c == L'\n' || c == L'\r') ? L' ' : c;
+    return r.substr(0, 2000);
+}
+
+void LoadList(const char* name, std::vector<SavedItem>& out) {
+    out.clear();
+    FILE* f = fopen(DataPath(name).c_str(), "rb");
+    if (!f) return;
+    std::string all;
+    char buf[8192];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0 && all.size() < (8u << 20)) all.append(buf, n);
+    fclose(f);
+    std::wstring w = FromUtf8(reinterpret_cast<const uint8_t*>(all.data()), all.size());
+    size_t p = 0;
+    while (p < w.size()) {
+        size_t e = w.find(L'\n', p);
+        std::wstring line = w.substr(p, e == std::wstring::npos ? std::wstring::npos : e - p);
+        p = e == std::wstring::npos ? w.size() : e + 1;
+        size_t a = line.find(L'\t'), b = a == std::wstring::npos ? a : line.find(L'\t', a + 1);
+        if (a == std::wstring::npos || b == std::wstring::npos) continue;
+        SavedItem it;
+        it.t = _wtoll_safe(line.substr(0, a));
+        it.url = line.substr(a + 1, b - a - 1);
+        it.title = line.substr(b + 1);
+        if (!it.url.empty()) out.push_back(it);
+    }
+}
+
+void SaveList(const char* name, const std::vector<SavedItem>& items) {
+    if (g_dataDir.empty()) return;
+    std::wstring w;
+    for (auto& it : items) w += std::to_wstring(it.t) + L"\t" + Clean(it.url) + L"\t" + Clean(it.title) + L"\n";
+    std::string tmp = DataPath(name) + ".tmp";
+    FILE* f = fopen(tmp.c_str(), "wb");
+    if (!f) return;
+    std::string u = ToUtf8(w);
+    fwrite(u.data(), 1, u.size(), f);
+    fclose(f);
+    rename(tmp.c_str(), DataPath(name).c_str());   // yarim yazilmis dosya kalmaz
+}
+
+void EnsureData() {
+    if (g_dataLoaded || g_dataDir.empty()) return;
+    g_dataLoaded = true;
+    LoadList("yerimleri.txt", g_bookmarks);
+    LoadList("gecmis.txt", g_historyItems);
+}
+
+bool Savable(const std::wstring& url) {
+    std::wstring l = ToLower(url);
+    return StartsWith(l, L"http://") || StartsWith(l, L"https://");
+}
+
+std::wstring DayLabel(long long ms) {
+    time_t s = time_t(ms / 1000), now = time(nullptr);
+    struct tm a, b;
+    localtime_r(&s, &a);
+    localtime_r(&now, &b);
+    static const wchar_t* ay[] = {L"Ocak", L"Şubat", L"Mart", L"Nisan", L"Mayıs", L"Haziran", L"Temmuz", L"Ağustos", L"Eylül", L"Ekim", L"Kasım", L"Aralık"};
+    if (a.tm_year == b.tm_year && a.tm_yday == b.tm_yday) return L"Bugün";
+    if (a.tm_year == b.tm_year && a.tm_yday + 1 == b.tm_yday) return L"Dün";
+    return std::to_wstring(a.tm_mday) + L" " + ay[a.tm_mon] + (a.tm_year == b.tm_year ? L"" : L" " + std::to_wstring(1900 + a.tm_year));
+}
+
+std::wstring ClockLabel(long long ms) {
+    time_t s = time_t(ms / 1000);
+    struct tm a;
+    localtime_r(&s, &a);
+    wchar_t buf[16];
+    swprintf(buf, 16, L"%02d:%02d", a.tm_hour, a.tm_min);
+    return buf;
+}
+
+const wchar_t* kListCss =
+    L"body{margin:0;background:$BG;color:$FG;font-family:sans-serif}.w{padding:28px 16px 40px}"
+    L"h1{font-size:24px;margin:0 0 4px}.alt{color:$MU;font-size:13px;margin:0 0 18px}"
+    L".g{color:$MU;font-size:13px;font-weight:600;margin:20px 4px 8px}"
+    L".kart{background:$CA;border:1px solid $LI;border-radius:18px;overflow:hidden}"
+    L".s{display:flex;align-items:center;border-top:1px solid $LI;padding:0 6px 0 14px}.s:first-child{border-top:0}"
+    L".s a.l{flex:1;min-width:0;display:block;padding:12px 0;text-decoration:none;color:$FG}"
+    L".s b{display:block;font-size:15px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}"
+    L".s span{display:block;color:$MU;font-size:12px;margin-top:2px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}"
+    L".s a.x{flex:none;width:40px;height:40px;line-height:40px;text-align:center;color:$MU;text-decoration:none;font-size:20px}"
+    L".bos{color:$MU;text-align:center;padding:48px 16px;font-size:14px}"
+    L".cip{display:inline-block;background:$CH;color:$AC;border-radius:999px;padding:9px 14px;font-size:13px;font-weight:600;margin:0 8px 8px 0;text-decoration:none}";
+
+std::wstring HostLabel(const std::wstring& url) {
+    Url u = ParseUrl(url);
+    std::wstring h = u.ok ? u.host : url;
+    if (StartsWith(h, L"www.")) h = h.substr(4);
+    return h;
+}
+
+std::wstring BookmarksPage() {
+    std::lock_guard<std::mutex> lk(g_dataMu);
+    EnsureData();
+    std::wstring h = L"<html><head><meta name=viewport content='width=device-width'><title>Yer imleri</title><style>" + Themed(kListCss) +
+                     L"</style></head><body><div class=w><h1>Yer imleri</h1><p class=alt>Menü → ☆ Yer imine ekle ile kaydettiğin sayfalar. "
+                     L"Bu telefonda saklanır, hiçbir yere gönderilmez.</p>";
+    if (g_bookmarks.empty()) return h + L"<div class=kart><div class=bos>Henüz yer imi yok.</div></div></div></body></html>";
+    h += L"<div class=kart>";
+    for (size_t i = g_bookmarks.size(); i-- > 0;) {
+        const SavedItem& b = g_bookmarks[i];
+        std::wstring t = b.title.empty() ? HostLabel(b.url) : b.title;
+        h += L"<div class=s><a class=l href='" + HtmlEscape(b.url) + L"'><b>" + HtmlEscape(t) + L"</b><span>" + HtmlEscape(HostLabel(b.url)) +
+             L"</span></a><a class=x href='about:bookmarks?sil=" + std::to_wstring(b.t) + L"'>×</a></div>";
+    }
+    return h + L"</div></div></body></html>";
+}
+
+std::wstring HistoryPage() {
+    std::lock_guard<std::mutex> lk(g_dataMu);
+    EnsureData();
+    std::wstring h = L"<html><head><meta name=viewport content='width=device-width'><title>Geçmiş</title><style>" + Themed(kListCss) +
+                     L"</style></head><body><div class=w><h1>Geçmiş</h1><p class=alt>Son 500 sayfa. Yalnızca bu telefonda saklanır.</p>"
+                     L"<a class=cip href='about:history?temizle'>Geçmişi temizle</a><a class=cip href='about:history?cerezler'>Çerezleri ve oturumları sil</a>";
+    if (g_historyItems.empty()) return h + L"<div class=kart><div class=bos>Geçmiş boş.</div></div></div></body></html>";
+    std::wstring day;
+    bool open = false;
+    for (size_t i = g_historyItems.size(); i-- > 0;) {
+        const SavedItem& it = g_historyItems[i];
+        std::wstring d = DayLabel(it.t);
+        if (d != day) {
+            if (open) h += L"</div>";
+            h += L"<div class=g>" + d + L"</div><div class=kart>";
+            day = d;
+            open = true;
+        }
+        std::wstring t = it.title.empty() ? HostLabel(it.url) : it.title;
+        h += L"<div class=s><a class=l href='" + HtmlEscape(it.url) + L"'><b>" + HtmlEscape(t) + L"</b><span>" + ClockLabel(it.t) + L" · " +
+             HtmlEscape(HostLabel(it.url)) + L"</span></a><a class=x href='about:history?sil=" + std::to_wstring(it.t) + L"'>×</a></div>";
+    }
+    if (open) h += L"</div>";
+    return h + L"</div></body></html>";
+}
+
+// about:bookmarks?sil=<zaman> / about:history?sil=<zaman> | temizle | cerezler
+void DataAction(const std::wstring& lurl) {
+    size_t q = lurl.find(L'?');
+    if (q == std::wstring::npos) return;
+    std::wstring query = lurl.substr(q + 1);
+    bool bm = StartsWith(lurl, L"about:bookmarks");
+    std::lock_guard<std::mutex> lk(g_dataMu);
+    EnsureData();
+    if (StartsWith(query, L"sil=")) {
+        long long t = _wtoll_safe(query.substr(4));
+        auto& v = bm ? g_bookmarks : g_historyItems;
+        v.erase(std::remove_if(v.begin(), v.end(), [t](const SavedItem& s) { return s.t == t; }), v.end());
+        SaveList(bm ? "yerimleri.txt" : "gecmis.txt", v);
+    } else if (!bm && query == L"temizle") {
+        g_historyItems.clear();
+        SaveList("gecmis.txt", g_historyItems);
+    } else if (!bm && query == L"cerezler") {
+        android::ClearCookies();
+    }
+}
+
 std::wstring HomePage() {
     struct Tile { const wchar_t *name, *letter, *color, *url; };
     static const Tile tiles[] = {
@@ -836,9 +1088,25 @@ std::wstring HomePage() {
         L"<a class=ara href='meros:ara'>Ara ya da adres yaz</a><div class=kis>";
     for (const Tile& t : tiles)
         h += std::wstring(L"<a class=k href='") + t.url + L"'><span class=i style='background:" + t.color + L"'>" + t.letter + L"</span>" + t.name + L"</a>";
+    {   // yer imleri: son eklenen 8 tanesi kisayol olarak
+        std::lock_guard<std::mutex> lk(g_dataMu);
+        EnsureData();
+        if (!g_bookmarks.empty()) {
+            static const wchar_t* renk[] = {L"#2856ff", L"#7c3aed", L"#0f9d8a", L"#e11d74", L"#f59e0b", L"#0ea5e9", L"#16a34a", L"#6b7280"};
+            h += L"</div><p class=alt style='text-align:left;margin:6px 4px 14px'>Yer imleri · <a style='color:inherit' href='about:bookmarks'>Tümü</a></p><div class=kis>";
+            int n = 0;
+            for (size_t i = g_bookmarks.size(); i-- > 0 && n < 8; n++) {
+                const SavedItem& b = g_bookmarks[i];
+                std::wstring name = b.title.empty() ? HostLabel(b.url) : b.title, host = HostLabel(b.url);
+                std::wstring letter = host.empty() ? L"•" : std::wstring(1, towupper(host[0]));
+                h += L"<a class=k href='" + HtmlEscape(b.url) + L"'><span class=i style='background:" + renk[(host.size() + i) % 8] + L"'>" +
+                     HtmlEscape(letter) + L"</span>" + HtmlEscape(name) + L"</a>";
+            }
+        }
+    }
     h += L"</div><div class=kart><b>Koruma açık</b><p>Bu sayfa merOS Shield'ın kendi motoruyla çizildi.</p>"
          L"<span class=cip>İzleyici engelleme</span><span class=cip>İlk taraf çerezler</span><span class=cip>Hafif YouTube</span></div>"
-         L"<p class=alt2>MerEngine + merJS · 0.6 deneysel</p></div></body></html>";
+         L"<p class=alt2>MerEngine + merJS · " + std::wstring(kAppVersion) + L"</p></div></body></html>";
     return h;
 }
 
@@ -851,7 +1119,20 @@ bool LoadPage(Page* p, const LoadReq& req) {
     std::wstring html;
     Url u = ParseUrl(req.url);
     if (u.ok && u.scheme == L"about") {
-        html = HomePage();
+        std::wstring lu = ToLower(req.url);
+        if (StartsWith(lu, L"about:update") || StartsWith(lu, L"about:guncelle")) {
+            size_t q = lu.find(L'?');
+            std::wstring query = q == std::wstring::npos ? L"" : lu.substr(q + 1);
+            if (query.find(L"restart") != std::wstring::npos) upd::Restart();
+            upd::HandleQuery(query);
+            html = upd::PageHtml(true, true);
+            p->updPage = true;
+            p->updHtml = html;
+            p->updDue = NowMs() + 700;
+        } else if (StartsWith(lu, L"about:bookmarks") || StartsWith(lu, L"about:history")) {
+            DataAction(lu);
+            html = StartsWith(lu, L"about:bookmarks") ? BookmarksPage() : HistoryPage();
+        } else html = HomePage();
         p->internal = true;
     } else {
         FetchOptions opt;
@@ -984,6 +1265,28 @@ bool LoadPage(Page* p, const LoadReq& req) {
     return !p->quit;
 }
 
+// ic sayfanin belgesini yerinde degistir (gecmise eklenmez)
+void ReplaceInternal(Page& p, const std::wstring& html) {
+    p.doc = ParseHTML(html);
+    p.focused = nullptr;
+    p.title = p.doc->title;
+    Restyle(p, false);
+    DoLayout(p);
+}
+
+// about:update: durum (denetleniyor / %ilerleme / hazir) degistikce belgeyi yeniden kur
+void RefreshUpdatePage(Page& p, bool force) {
+    p.updDue = NowMs() + (upd::IsLive() ? 500 : 1500);
+    std::wstring html = upd::PageHtml(true, true);
+    if (!force && html == p.updHtml) return;
+    p.updHtml = html;
+    p.doc = ParseHTML(html);
+    p.focused = nullptr;
+    p.title = p.doc->title;
+    Restyle(p, false);
+    DoLayout(p);
+}
+
 void RunTask(Page& p, const std::function<void()>& f) {
     try { f(); } catch (...) { PageLog(&p, 2, L"Beklenmeyen hata"); }
 }
@@ -1012,6 +1315,10 @@ void PageThread(std::shared_ptr<Page> sp, LoadReq req) {
             double w2 = std::max(0.0, p.styleDue - NowMs());
             wait = wait < 0 ? w2 : std::min(wait, w2);
         }
+        if (p.updPage) {
+            double w3 = std::max(0.0, p.updDue - NowMs());
+            wait = wait < 0 ? w3 : std::min(wait, w3);
+        }
         if (p.layoutQueued) wait = 0;
         std::deque<std::function<void()>> tasks;
         {
@@ -1030,6 +1337,7 @@ void PageThread(std::shared_ptr<Page> sp, LoadReq req) {
         }
         if (p.styleQueued && NowMs() >= p.styleDue) RunTask(p, [&p]() { Restyle(p, true); });
         if (p.layoutQueued) RunTask(p, [&p]() { DoLayout(p); });
+        if (p.updPage && NowMs() >= p.updDue) RunTask(p, [&p]() { RefreshUpdatePage(p, false); });
     }
     // temizlik bu is parcaciginda
     p.rt.reset();
@@ -1044,6 +1352,48 @@ namespace mer {
 namespace engine {
 
 void SetDark(bool dark) { g_dark = dark; }
+
+// ---- yer imleri / gecmis (arayuz is parcacigindan cagrilir) ----
+void SetDataDir(const std::wstring& dir) {
+    std::lock_guard<std::mutex> lk(g_dataMu);
+    g_dataDir = dir;
+}
+
+void HistoryAdd(const std::wstring& url, const std::wstring& title) {
+    if (!Savable(url)) return;
+    std::lock_guard<std::mutex> lk(g_dataMu);
+    EnsureData();
+    long long now = WallMs();
+    if (!g_historyItems.empty() && g_historyItems.back().url == url) {   // ayni sayfa: basligi guncelle
+        if (!title.empty()) g_historyItems.back().title = title;
+    } else {
+        SavedItem it;
+        it.url = url; it.title = title; it.t = std::max(now, g_historyItems.empty() ? 0LL : g_historyItems.back().t + 1);
+        g_historyItems.push_back(it);
+        if (g_historyItems.size() > 500) g_historyItems.erase(g_historyItems.begin(), g_historyItems.begin() + (g_historyItems.size() - 500));
+    }
+    SaveList("gecmis.txt", g_historyItems);
+}
+
+bool IsBookmarked(const std::wstring& url) {
+    std::lock_guard<std::mutex> lk(g_dataMu);
+    EnsureData();
+    for (auto& b : g_bookmarks) if (b.url == url) return true;
+    return false;
+}
+
+bool BookmarkToggle(const std::wstring& url, const std::wstring& title) {
+    if (!Savable(url)) return false;
+    std::lock_guard<std::mutex> lk(g_dataMu);
+    EnsureData();
+    for (size_t i = 0; i < g_bookmarks.size(); i++)
+        if (g_bookmarks[i].url == url) { g_bookmarks.erase(g_bookmarks.begin() + long(i)); SaveList("yerimleri.txt", g_bookmarks); return false; }
+    SavedItem it;
+    it.url = url; it.title = title; it.t = std::max(WallMs(), g_bookmarks.empty() ? 0LL : g_bookmarks.back().t + 1);
+    g_bookmarks.push_back(it);
+    SaveList("yerimleri.txt", g_bookmarks);
+    return true;
+}
 
 long long OpenPage(const std::wstring& url, const std::wstring& method, const std::string& body, const std::wstring& ctype, float vw, float vh) {
     auto p = std::make_shared<Page>();

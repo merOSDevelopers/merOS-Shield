@@ -7,17 +7,20 @@
 #include <pthread.h>
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <deque>
 #include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <unordered_map>
 #include <vector>
 #include "platform_android.h"
+#include "updater.h"
 #include "url.h"
 #include "util.h"
 
@@ -66,7 +69,26 @@ struct Jm {
     // ag
     jmethodID URL_init, URL_openConnection, Conn_setRequestMethod, Conn_setRequestProperty, Conn_setFollow, Conn_setConnectTimeout,
         Conn_setReadTimeout, Conn_setDoOutput, Conn_getOutputStream, Conn_getResponseCode, Conn_getURL, Conn_getContentType,
-        Conn_getInputStream, Conn_getErrorStream, Conn_disconnect, IS_read, IS_close, OS_write, OS_close, URL_toString;
+        Conn_getInputStream, Conn_getErrorStream, Conn_disconnect, IS_read, IS_close, OS_write, OS_close, URL_toString,
+        Conn_getContentLengthLong;
+    // guncelleme: APK'yi Indirilenler'e yaz + yukleyiciyi ac (istege bagli; bulunamazsa guncelleme elle yapilir)
+    jclass ContentValues = nullptr, ContentResolver = nullptr, MSDownloads = nullptr;
+    jmethodID CV_init = nullptr, CV_putStr = nullptr, Act_getContentResolver = nullptr, CR_insert = nullptr, CR_openOutputStream = nullptr,
+        Intent_setDataAndType = nullptr, Intent_addFlags = nullptr;
+    jobject DownloadsUri = nullptr;
+    // WebSocket tasiyicisi: TCP soket + TLS (istege bagli)
+    jclass Socket = nullptr, InetSockAddr = nullptr, SSLSockFactory = nullptr, SSLSocket = nullptr, HttpsConn = nullptr, HostVerifier = nullptr;
+    jmethodID Sock_init = nullptr, Sock_connect = nullptr, Sock_setSoTimeout = nullptr, Sock_getIn = nullptr, Sock_getOut = nullptr,
+        Sock_close = nullptr, Sock_setNoDelay = nullptr, ISA_init = nullptr, SSF_getDefault = nullptr, SSF_createLayered = nullptr,
+        SSL_startHandshake = nullptr, SSL_getSession = nullptr, Https_defaultVerifier = nullptr, HV_verify = nullptr, IS_readOff = nullptr,
+        OS_writeOff = nullptr, OS_flush = nullptr;
+    // kalici cerezler (CookieStore <-> dosya) ve uygulama klasoru
+    jclass CookieStore = nullptr, List = nullptr, URI = nullptr, HttpCookie = nullptr, File = nullptr;
+    jmethodID CM_getCookieStore = nullptr, CS_getURIs = nullptr, CS_get = nullptr, CS_add = nullptr, CS_removeAll = nullptr, List_size = nullptr,
+        List_get = nullptr, URI_create = nullptr, HC_init = nullptr, HC_getName = nullptr, HC_getValue = nullptr, HC_getDomain = nullptr,
+        HC_getPath = nullptr, HC_getMaxAge = nullptr, HC_getSecure = nullptr, HC_isHttpOnly = nullptr, HC_hasExpired = nullptr,
+        HC_getVersion = nullptr, HC_setDomain = nullptr, HC_setPath = nullptr, HC_setMaxAge = nullptr, HC_setSecure = nullptr,
+        HC_setHttpOnly = nullptr, HC_setVersion = nullptr, Act_getFilesDir = nullptr, File_getAbsolutePath = nullptr, Activity_onPause = nullptr;
     // cizim
     jmethodID Paint_init, Paint_setColor, Paint_setStyle, Paint_setStrokeWidth, Paint_setTextSize, Paint_setTypeface, Paint_setShader,
         Paint_setMaskFilter, Paint_setColorFilter, Paint_measureText, Paint_getFontMetrics, Paint_setStrokeCap, Paint_setStrokeJoin,
@@ -150,6 +172,78 @@ bool InitJni(JNIEnv* env) {
     MID(Conn_disconnect, HttpURLConnection, "disconnect", "()V")
     MID(IS_read, InputStream, "read", "([B)I") MID(IS_close, InputStream, "close", "()V")
     MID(OS_write, OutputStream, "write", "([B)V") MID(OS_close, OutputStream, "close", "()V")
+    MID(Conn_getContentLengthLong, HttpURLConnection, "getContentLengthLong", "()J")
+    {   // istege bagli: guncelleme yukleyicisi
+        auto opt = [&](const char* n) -> jclass { jclass c = env->FindClass(n); if (!c) { ClearExc(env); return nullptr; } jclass g = (jclass)env->NewGlobalRef(c); env->DeleteLocalRef(c); return g; };
+        auto om = [&](jclass c, const char* n, const char* sg) -> jmethodID { if (!c) return nullptr; jmethodID m = env->GetMethodID(c, n, sg); if (!m) ClearExc(env); return m; };
+        M.ContentValues = opt("android/content/ContentValues");
+        M.ContentResolver = opt("android/content/ContentResolver");
+        M.MSDownloads = opt("android/provider/MediaStore$Downloads");
+        M.CV_init = om(M.ContentValues, "<init>", "()V");
+        M.CV_putStr = om(M.ContentValues, "put", "(Ljava/lang/String;Ljava/lang/String;)V");
+        M.Act_getContentResolver = om(C.Activity, "getContentResolver", "()Landroid/content/ContentResolver;");
+        M.CR_insert = om(M.ContentResolver, "insert", "(Landroid/net/Uri;Landroid/content/ContentValues;)Landroid/net/Uri;");
+        M.CR_openOutputStream = om(M.ContentResolver, "openOutputStream", "(Landroid/net/Uri;)Ljava/io/OutputStream;");
+        M.Intent_setDataAndType = om(C.Intent, "setDataAndType", "(Landroid/net/Uri;Ljava/lang/String;)Landroid/content/Intent;");
+        M.Intent_addFlags = om(C.Intent, "addFlags", "(I)Landroid/content/Intent;");
+        if (M.MSDownloads) M.DownloadsUri = SObj(M.MSDownloads, "EXTERNAL_CONTENT_URI", "Landroid/net/Uri;");
+        auto osm = [&](jclass c, const char* n, const char* sg) -> jmethodID { if (!c) return nullptr; jmethodID m = env->GetStaticMethodID(c, n, sg); if (!m) ClearExc(env); return m; };
+        M.Socket = opt("java/net/Socket");
+        M.InetSockAddr = opt("java/net/InetSocketAddress");
+        M.SSLSockFactory = opt("javax/net/ssl/SSLSocketFactory");
+        M.SSLSocket = opt("javax/net/ssl/SSLSocket");
+        M.HttpsConn = opt("javax/net/ssl/HttpsURLConnection");
+        M.HostVerifier = opt("javax/net/ssl/HostnameVerifier");
+        M.Sock_init = om(M.Socket, "<init>", "()V");
+        M.Sock_connect = om(M.Socket, "connect", "(Ljava/net/SocketAddress;I)V");
+        M.Sock_setSoTimeout = om(M.Socket, "setSoTimeout", "(I)V");
+        M.Sock_getIn = om(M.Socket, "getInputStream", "()Ljava/io/InputStream;");
+        M.Sock_getOut = om(M.Socket, "getOutputStream", "()Ljava/io/OutputStream;");
+        M.Sock_close = om(M.Socket, "close", "()V");
+        M.Sock_setNoDelay = om(M.Socket, "setTcpNoDelay", "(Z)V");
+        M.ISA_init = om(M.InetSockAddr, "<init>", "(Ljava/lang/String;I)V");
+        M.SSF_getDefault = osm(M.SSLSockFactory, "getDefault", "()Ljavax/net/SocketFactory;");
+        M.SSF_createLayered = om(M.SSLSockFactory, "createSocket", "(Ljava/net/Socket;Ljava/lang/String;IZ)Ljava/net/Socket;");
+        M.SSL_startHandshake = om(M.SSLSocket, "startHandshake", "()V");
+        M.SSL_getSession = om(M.SSLSocket, "getSession", "()Ljavax/net/ssl/SSLSession;");
+        M.Https_defaultVerifier = osm(M.HttpsConn, "getDefaultHostnameVerifier", "()Ljavax/net/ssl/HostnameVerifier;");
+        M.HV_verify = om(M.HostVerifier, "verify", "(Ljava/lang/String;Ljavax/net/ssl/SSLSession;)Z");
+        M.IS_readOff = om(C.InputStream, "read", "([BII)I");
+        M.OS_writeOff = om(C.OutputStream, "write", "([BII)V");
+        M.OS_flush = om(C.OutputStream, "flush", "()V");
+        M.CookieStore = opt("java/net/CookieStore");
+        M.List = opt("java/util/List");
+        M.URI = opt("java/net/URI");
+        M.HttpCookie = opt("java/net/HttpCookie");
+        M.File = opt("java/io/File");
+        M.CM_getCookieStore = om(C.CookieManager, "getCookieStore", "()Ljava/net/CookieStore;");
+        M.CS_getURIs = om(M.CookieStore, "getURIs", "()Ljava/util/List;");
+        M.CS_get = om(M.CookieStore, "get", "(Ljava/net/URI;)Ljava/util/List;");
+        M.CS_add = om(M.CookieStore, "add", "(Ljava/net/URI;Ljava/net/HttpCookie;)V");
+        M.CS_removeAll = om(M.CookieStore, "removeAll", "()Z");
+        M.List_size = om(M.List, "size", "()I");
+        M.List_get = om(M.List, "get", "(I)Ljava/lang/Object;");
+        M.URI_create = osm(M.URI, "create", "(Ljava/lang/String;)Ljava/net/URI;");
+        M.HC_init = om(M.HttpCookie, "<init>", "(Ljava/lang/String;Ljava/lang/String;)V");
+        M.HC_getName = om(M.HttpCookie, "getName", "()Ljava/lang/String;");
+        M.HC_getValue = om(M.HttpCookie, "getValue", "()Ljava/lang/String;");
+        M.HC_getDomain = om(M.HttpCookie, "getDomain", "()Ljava/lang/String;");
+        M.HC_getPath = om(M.HttpCookie, "getPath", "()Ljava/lang/String;");
+        M.HC_getMaxAge = om(M.HttpCookie, "getMaxAge", "()J");
+        M.HC_getSecure = om(M.HttpCookie, "getSecure", "()Z");
+        M.HC_isHttpOnly = om(M.HttpCookie, "isHttpOnly", "()Z");
+        M.HC_hasExpired = om(M.HttpCookie, "hasExpired", "()Z");
+        M.HC_getVersion = om(M.HttpCookie, "getVersion", "()I");
+        M.HC_setDomain = om(M.HttpCookie, "setDomain", "(Ljava/lang/String;)V");
+        M.HC_setPath = om(M.HttpCookie, "setPath", "(Ljava/lang/String;)V");
+        M.HC_setMaxAge = om(M.HttpCookie, "setMaxAge", "(J)V");
+        M.HC_setSecure = om(M.HttpCookie, "setSecure", "(Z)V");
+        M.HC_setHttpOnly = om(M.HttpCookie, "setHttpOnly", "(Z)V");
+        M.HC_setVersion = om(M.HttpCookie, "setVersion", "(I)V");
+        M.Act_getFilesDir = om(C.Activity, "getFilesDir", "()Ljava/io/File;");
+        M.File_getAbsolutePath = om(M.File, "getAbsolutePath", "()Ljava/lang/String;");
+        M.Activity_onPause = om(C.Activity, "onPause", "()V");
+    }
 
     MID(Paint_init, Paint, "<init>", "(I)V") MID(Paint_setColor, Paint, "setColor", "(I)V")
     MID(Paint_setStyle, Paint, "setStyle", "(Landroid/graphics/Paint$Style;)V") MID(Paint_setStrokeWidth, Paint, "setStrokeWidth", "(F)V")
@@ -244,7 +338,7 @@ bool InitJni(JNIEnv* env) {
     MID(Activity_setContentView, Activity, "setContentView", "(Landroid/view/View;)V")
     MID(Activity_getIntent, Activity, "getIntent", "()Landroid/content/Intent;") MID(Intent_getDataString, Intent, "getDataString", "()Ljava/lang/String;")
     MID(Activity_onCreate, Activity, "onCreate", "(Landroid/os/Bundle;)V") MID(Activity_onBackPressed, Activity, "onBackPressed", "()V")
-    MID(Activity_onDestroy, Activity, "onDestroy", "()V")
+    MID(Activity_onDestroy, Activity, "onDestroy", "()V") M.Activity_onPause = env->GetMethodID(C.Activity, "onPause", "()V"); if (!M.Activity_onPause) { ClearExc(env); return false; }
     MID(Activity_onConfigurationChanged, Activity, "onConfigurationChanged", "(Landroid/content/res/Configuration;)V")
     MID(Activity_getResources, Activity, "getResources", "()Landroid/content/res/Resources;")
     MID(Activity_getWindow, Activity, "getWindow", "()Landroid/view/Window;")
@@ -330,7 +424,8 @@ std::wstring WStr(JNIEnv* env, jstring js) {
 }
 
 int HttpRequest(const std::wstring& url, const std::wstring& method, const std::wstring& headers, const std::string& body,
-                size_t maxBytes, std::string& out, std::wstring& finalUrl, std::wstring& contentType, bool& truncated) {
+                size_t maxBytes, std::string& out, std::wstring& finalUrl, std::wstring& contentType, bool& truncated,
+                const std::function<void(uint64_t, uint64_t)>* progress) {
     out.clear();
     truncated = false;
     JNIEnv* env = Env();
@@ -381,6 +476,8 @@ int HttpRequest(const std::wstring& url, const std::wstring& method, const std::
     if (!Failed(env)) contentType = WStr(env, ct);
     jobject is = env->CallObjectMethod(conn, code >= 400 ? M.Conn_getErrorStream : M.Conn_getInputStream);
     if (Failed(env)) is = nullptr;
+    uint64_t total = 0;
+    if (progress && *progress) { jlong cl = env->CallLongMethod(conn, M.Conn_getContentLengthLong); if (!Failed(env) && cl > 0) total = uint64_t(cl); }
     if (is) {
         jbyteArray buf = env->NewByteArray(65536);
         for (;;) {
@@ -390,6 +487,7 @@ int HttpRequest(const std::wstring& url, const std::wstring& method, const std::
             size_t at = out.size();
             out.resize(at + size_t(n));
             env->GetByteArrayRegion(buf, 0, n, reinterpret_cast<jbyte*>(&out[at]));
+            if (progress && *progress) (*progress)(out.size(), total);
         }
         env->CallVoidMethod(is, M.IS_close);
         Failed(env);
@@ -487,15 +585,18 @@ struct Theme {
 Theme Light() { return {0xFFFFFFFF, 0xFFE6E8EE, 0xFFEFF1F5, 0xFF171A21, 0xFF6B7280, 0xFF2F3440, 0xFF3550F0, 0xFFE8EDFF, 0xFFFFFFFF, 0x66000000}; }
 Theme Dark() { return {0xFF15171C, 0xFF262A33, 0xFF23262D, 0xFFE8EAF0, 0xFF9AA1AD, 0xFFD4D7DE, 0xFF8EA6FF, 0xFF1F2A4D, 0xFF1B1E24, 0x88000000}; }
 
-enum IconId { IcBack, IcFwd, IcReload, IcHome, IcMenu, IcLock, IcInfo, IcShare, IcCopy, IcExternal, IcSearch, IcClose };
+enum IconId { IcBack, IcFwd, IcReload, IcHome, IcMenu, IcLock, IcInfo, IcShare, IcCopy, IcExternal, IcSearch, IcClose, IcStar, IcBookmarks, IcHistory };
 
 enum Btn { BtnNone = 0, BtnBack = 1, BtnPill = 2, BtnReload = 3, BtnMenu = 4,
-           MnFwd = 11, MnReload = 12, MnHome = 13, MnShare = 14, MnCopy = 21, MnExternal = 22, MnAbout = 23 };
+           MnFwd = 11, MnReload = 12, MnHome = 13, MnShare = 14, MnCopy = 21, MnExternal = 22, MnAbout = 23,
+           MnBookmark = 24, MnBookmarks = 25, MnHistory = 26 };
 
 struct NavEntry { std::wstring url, method, ctype; std::string body; };
 
 struct Ui {
     jobject activity = nullptr, view = nullptr, urlEdit = nullptr, handler = nullptr, runnable = nullptr;
+    jobject cookieMgr = nullptr;   // java.net.CookieManager (global ref)
+    std::wstring filesDir;         // uygulamaya ozel klasor
     jobject scroller = nullptr, velocity = nullptr, imm = nullptr;
     jobject paint = nullptr, icon = nullptr, tTitle = nullptr, tBody = nullptr, tSmall = nullptr, rectF = nullptr, rect = nullptr, path = nullptr;
     float density = 2.f;
@@ -756,6 +857,10 @@ const float kIcons[][56] = {
     /*External*/ {OpM, 14, 4, OpL, 20, 4, OpL, 20, 10, OpM, 20, 4, OpL, 11, 13, OpM, 18, 14, OpL, 18, 18.5f, OpQ, 18, 20, 16.5f, 20, OpL, 5.5f, 20, OpQ, 4, 20, 4, 18.5f, OpL, 4, 7.5f, OpQ, 4, 6, 5.5f, 6, OpL, 10, 6, OpE},
     /*Search*/ {OpO, 10.5f, 10.5f, 6.5f, OpM, 15.3f, 15.3f, OpL, 20, 20, OpE},
     /*Close*/ {OpM, 6, 6, OpL, 18, 18, OpM, 18, 6, OpL, 6, 18, OpE},
+    /*Star*/ {OpM, 12.0f, 3.5f, OpL, 14.35f, 9.56f, OpL, 20.84f, 9.93f, OpL, 15.8f, 14.04f, OpL, 17.47f, 20.32f, OpL, 12.0f, 16.8f, OpL, 6.53f, 20.32f,
+              OpL, 8.2f, 14.04f, OpL, 3.16f, 9.93f, OpL, 9.65f, 9.56f, OpL, 12.0f, 3.5f, OpE},
+    /*Bookmarks*/ {OpM, 6.5f, 4, OpL, 17.5f, 4, OpL, 17.5f, 20.5f, OpL, 12, 16.2f, OpL, 6.5f, 20.5f, OpL, 6.5f, 4, OpE},
+    /*History*/ {OpO, 12, 12, 8.5f, OpM, 12, 7, OpL, 12, 12, OpL, 15.5f, 14.2f, OpE},
 };
 
 void Icon(JNIEnv* env, jobject canvas, int id, float cx, float cy, float size, uint32_t color, float stroke = 2.0f) {
@@ -855,7 +960,8 @@ float MenuT(JNIEnv* env) {
     t = std::max(0.f, std::min(1.f, t));
     return U.menuOpen ? Ease(t) : 1 - Ease(t);
 }
-float SheetH() { return Dp(180 + 3 * 52 + 24); }
+const int kMenuRows = 6;
+float SheetH() { return Dp(180 + kMenuRows * 52 + 24); }
 float SheetTop(float t) { return U.viewHpx - SheetH() * t; }
 
 int MenuHit(float x, float y) {
@@ -869,8 +975,8 @@ int MenuHit(float x, float y) {
     }
     if (ry >= Dp(180)) {
         int row = int((ry - Dp(180)) / Dp(52));
-        static const int r[3] = {MnCopy, MnExternal, MnAbout};
-        if (row >= 0 && row < 3) return r[row];
+        static const int r[kMenuRows] = {MnBookmark, MnBookmarks, MnHistory, MnCopy, MnExternal, MnAbout};
+        if (row >= 0 && row < kMenuRows) return r[row];
     }
     return BtnNone;
 }
@@ -1197,12 +1303,19 @@ void DrawMenu(JNIEnv* env, jobject canvas, float tt) {
     }
     // satirlar
     struct R { int id, icon; const wchar_t* label; };
-    R rs[3] = {{MnCopy, IcCopy, L"Bağlantıyı kopyala"}, {MnExternal, IcExternal, L"Başka uygulamada aç"}, {MnAbout, IcInfo, L"merOS Shield hakkında"}};
-    for (int i = 0; i < 3; i++) {
+    bool yeni = upd::Get().state == upd::State::Available || upd::Get().state == upd::State::Ready;
+    bool yerimi = !IsHome() && engine::IsBookmarked(U.currentUrl);
+    R rs[kMenuRows] = {{MnBookmark, IcStar, yerimi ? L"Yer iminden çıkar" : L"Yer imine ekle"},
+                       {MnBookmarks, IcBookmarks, L"Yer imleri"},
+                       {MnHistory, IcHistory, L"Geçmiş"},
+                       {MnCopy, IcCopy, L"Bağlantıyı kopyala"}, {MnExternal, IcExternal, L"Başka uygulamada aç"},
+                       {MnAbout, IcInfo, yeni ? L"Hakkında  ●  Güncelleme var" : L"merOS Shield hakkında / güncelleme"}};
+    for (int i = 0; i < kMenuRows; i++) {
         float y0 = top + Dp(180) + Dp(52) * float(i), cy = y0 + Dp(26);
         if (U.pressed == rs[i].id && U.touch == Ui::TMenu) Fill(env, canvas, Dp(10), y0 + Dp(2), U.viewWpx - Dp(10), y0 + Dp(50), Dp(14), t.pill);
-        Icon(env, canvas, rs[i].icon, pad + Dp(12), cy, Dp(22), t.icon);
-        Text(env, canvas, U.tBody, rs[i].label, pad + Dp(44), cy + Dp(5.5f), t.text);
+        bool dim = (rs[i].id == MnBookmark || rs[i].id == MnCopy || rs[i].id == MnExternal) && IsHome();
+        Icon(env, canvas, rs[i].icon, pad + Dp(12), cy, Dp(22), (rs[i].id == MnBookmark && yerimi) ? t.accent : dim ? WithAlpha(t.icon, 0.35f) : t.icon);
+        Text(env, canvas, U.tBody, rs[i].label, pad + Dp(44), cy + Dp(5.5f), dim ? t.muted : t.text);
     }
 }
 
@@ -1259,12 +1372,133 @@ void MenuAction(JNIEnv* env, int id) {
         break;
     }
     case MnExternal: if (!IsHome()) android::OpenExternal(U.currentUrl); break;
-    case MnAbout: Toast(env, L"merOS Shield 0.6 deneysel · MerEngine + merJS"); break;
+    case MnAbout: Navigate(env, L"about:update"); break;
+    case MnBookmark:
+        if (IsHome()) break;
+        Toast(env, engine::BookmarkToggle(U.currentUrl, U.title) ? L"Yer imlerine eklendi" : L"Yer imlerinden çıkarıldı");
+        break;
+    case MnBookmarks: Navigate(env, L"about:bookmarks"); break;
+    case MnHistory: Navigate(env, L"about:history"); break;
     default: break;
     }
 }
 
 // ---------------- Yerel yontemler ----------------
+// ---------------- Kalici cerezler: CookieStore <-> filesDir/cerezler.txt ----------------
+// Giris yapilan siteler uygulama kapanip acilinca da acik kalsin. Yalnizca bu uygulamanin ozel klasorunde durur.
+std::mutex g_cookieMu;
+std::map<std::string, long long> g_cookieExpiry;   // anahtar -> mutlak bitis (ms, -1: oturum cerezi)
+
+long long WallNowMs() {
+    return (long long)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+}
+bool CookiesReady() {
+    return U.cookieMgr && M.CM_getCookieStore && M.CS_getURIs && M.CS_get && M.CS_add && M.List_size && M.List_get && M.URI_create && M.HC_init &&
+           M.HC_getName && M.HC_getValue && M.HC_getDomain && M.HC_getPath && M.HC_getMaxAge && M.HC_getSecure && M.HC_hasExpired &&
+           M.HC_setDomain && M.HC_setPath && M.HC_setMaxAge && M.HC_setSecure && !U.filesDir.empty();
+}
+std::string CookieFile() { return ToUtf8(U.filesDir) + "/cerezler.txt"; }
+std::string JU(JNIEnv* env, jobject s) { return s ? ToUtf8(android::WStr(env, static_cast<jstring>(s))) : std::string(); }
+bool HasCtl(const std::string& s) { for (char c : s) if (c == '\t' || c == '\n' || c == '\r') return true; return false; }
+std::vector<std::string> SplitTab(const std::string& line) {
+    std::vector<std::string> v;
+    size_t p = 0;
+    for (;;) { size_t e = line.find('\t', p); v.push_back(line.substr(p, e == std::string::npos ? std::string::npos : e - p)); if (e == std::string::npos) break; p = e + 1; }
+    return v;
+}
+
+void LoadCookies(JNIEnv* env) {
+    std::lock_guard<std::mutex> lk(g_cookieMu);
+    if (!CookiesReady()) return;
+    FILE* f = fopen(CookieFile().c_str(), "rb");
+    if (!f) return;
+    std::string all;
+    char buf[8192];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), f)) > 0 && all.size() < (4u << 20)) all.append(buf, n);
+    fclose(f);
+    Frame fr(env, 16);
+    jobject store = env->CallObjectMethod(U.cookieMgr, M.CM_getCookieStore);
+    if (Failed(env) || !store) return;
+    long long now = WallNowMs();
+    size_t p = 0;
+    while (p < all.size()) {
+        size_t e = all.find('\n', p);
+        std::string line = all.substr(p, e == std::string::npos ? std::string::npos : e - p);
+        p = e == std::string::npos ? all.size() : e + 1;
+        auto v = SplitTab(line);
+        if (v.size() < 9 || v[1].empty()) continue;
+        long long exp = std::atoll(v[5].c_str());
+        if (exp != -1 && exp <= now) continue;   // suresi dolmus
+        Frame f2(env, 16);
+        auto J = [&](const std::string& x) { return android::JStr(env, FromUtf8(reinterpret_cast<const uint8_t*>(x.data()), x.size())); };
+        jobject c = env->NewObject(M.HttpCookie, M.HC_init, J(v[1]), J(v[2]));
+        if (Failed(env) || !c) continue;
+        if (!v[3].empty()) env->CallVoidMethod(c, M.HC_setDomain, J(v[3]));
+        if (!v[4].empty()) env->CallVoidMethod(c, M.HC_setPath, J(v[4]));
+        env->CallVoidMethod(c, M.HC_setMaxAge, jlong(exp == -1 ? -1 : std::max(1LL, (exp - now) / 1000)));
+        env->CallVoidMethod(c, M.HC_setSecure, jboolean(v[6] == "1"));
+        if (M.HC_setHttpOnly) env->CallVoidMethod(c, M.HC_setHttpOnly, jboolean(v[7] == "1"));
+        if (M.HC_setVersion) env->CallVoidMethod(c, M.HC_setVersion, jint(std::atoi(v[8].c_str())));
+        jobject uri = env->CallStaticObjectMethod(M.URI, M.URI_create, J(v[0]));
+        if (Failed(env) || !uri) continue;
+        env->CallVoidMethod(store, M.CS_add, uri, c);
+        if (Failed(env)) continue;
+        g_cookieExpiry[v[0] + "|" + v[1] + "|" + v[3] + "|" + v[4] + "|" + v[2]] = exp;
+    }
+}
+
+void SaveCookies(JNIEnv* env) {
+    std::lock_guard<std::mutex> lk(g_cookieMu);
+    if (!CookiesReady()) return;
+    Frame fr(env, 32);
+    jobject store = env->CallObjectMethod(U.cookieMgr, M.CM_getCookieStore);
+    jobject uris = store ? env->CallObjectMethod(store, M.CS_getURIs) : nullptr;
+    if (Failed(env) || !uris) return;
+    long long now = WallNowMs();
+    std::string out;
+    std::map<std::string, long long> keep;
+    std::set<std::string> seen;
+    jint nu = env->CallIntMethod(uris, M.List_size);
+    for (jint i = 0; i < nu && out.size() < (2u << 20); i++) {
+        Frame f2(env, 32);
+        jobject uri = env->CallObjectMethod(uris, M.List_get, i);
+        if (Failed(env) || !uri) continue;
+        std::string us = JU(env, env->CallObjectMethod(uri, M.Obj_toString));
+        jobject list = env->CallObjectMethod(store, M.CS_get, uri);
+        if (Failed(env) || !list || us.empty() || HasCtl(us)) continue;
+        jint nc = env->CallIntMethod(list, M.List_size);
+        for (jint k = 0; k < nc; k++) {
+            Frame f3(env, 16);
+            jobject c = env->CallObjectMethod(list, M.List_get, k);
+            if (Failed(env) || !c) continue;
+            if (env->CallBooleanMethod(c, M.HC_hasExpired)) { Failed(env); continue; }
+            std::string name = JU(env, env->CallObjectMethod(c, M.HC_getName)), value = JU(env, env->CallObjectMethod(c, M.HC_getValue)),
+                        domain = JU(env, env->CallObjectMethod(c, M.HC_getDomain)), path = JU(env, env->CallObjectMethod(c, M.HC_getPath));
+            long long maxAge = env->CallLongMethod(c, M.HC_getMaxAge);
+            bool secure = env->CallBooleanMethod(c, M.HC_getSecure);
+            bool httpOnly = M.HC_isHttpOnly ? env->CallBooleanMethod(c, M.HC_isHttpOnly) : false;
+            int version = M.HC_getVersion ? env->CallIntMethod(c, M.HC_getVersion) : 0;
+            if (Failed(env) || name.empty() || HasCtl(name + value + domain + path)) continue;
+            std::string dedupe = name + "|" + domain + "|" + path + "|" + (domain.empty() ? us : std::string());
+            if (!seen.insert(dedupe).second) continue;
+            std::string key = us + "|" + name + "|" + domain + "|" + path + "|" + value;
+            auto it = g_cookieExpiry.find(key);
+            long long exp = it != g_cookieExpiry.end() ? it->second : (maxAge < 0 ? -1 : now + maxAge * 1000);
+            keep[key] = exp;
+            out += us + "\t" + name + "\t" + value + "\t" + domain + "\t" + path + "\t" + std::to_string(exp) + "\t" + (secure ? "1" : "0") + "\t" +
+                   (httpOnly ? "1" : "0") + "\t" + std::to_string(version) + "\n";
+        }
+    }
+    g_cookieExpiry.swap(keep);
+    std::string tmp = CookieFile() + ".tmp";
+    FILE* f = fopen(tmp.c_str(), "wb");
+    if (!f) return;
+    fwrite(out.data(), 1, out.size(), f);
+    fclose(f);
+    rename(tmp.c_str(), CookieFile().c_str());
+}
+
 void JNICALL Main_onCreate(JNIEnv* env, jobject self, jobject bundle) {
     env->CallBooleanMethod(self, M.Activity_requestWindowFeature, jint(1));   // FEATURE_NO_TITLE
     Failed(env);
@@ -1285,6 +1519,14 @@ void JNICALL Main_onCreate(JNIEnv* env, jobject self, jobject bundle) {
     jobject cm = env->NewObject(C.CookieManager, M.CM_init, nullptr, M.PolicyOriginal);
     env->CallStaticVoidMethod(C.CookieHandler, M.CH_setDefault, cm);
     Failed(env);
+    if (cm) { if (U.cookieMgr) env->DeleteGlobalRef(U.cookieMgr); U.cookieMgr = env->NewGlobalRef(cm); }
+    if (M.Act_getFilesDir && M.File_getAbsolutePath) {   // uygulamaya ozel klasor: cerezler, yer imleri, gecmis
+        jobject fd = env->CallObjectMethod(self, M.Act_getFilesDir);
+        jobject ap = (!Failed(env) && fd) ? env->CallObjectMethod(fd, M.File_getAbsolutePath) : nullptr;
+        if (!Failed(env) && ap) U.filesDir = android::WStr(env, static_cast<jstring>(ap));
+        engine::SetDataDir(U.filesDir);
+    }
+    LoadCookies(env);
     // cizim nesneleri
     U.paint = env->NewGlobalRef(env->NewObject(C.Paint, M.Paint_init, jint(1 | 2)));
     U.icon = env->NewGlobalRef(env->NewObject(C.Paint, M.Paint_init, jint(1)));
@@ -1333,9 +1575,19 @@ void JNICALL Main_onCreate(JNIEnv* env, jobject self, jobject bundle) {
     }
     Failed(env);
     Navigate(env, start);
+    // GitHub Releases: arka planda sessiz denetim (yeni surum varsa menude isaret)
+    static bool updInit = false;
+    if (!updInit) { updInit = true; upd::Init(); upd::CheckAsync(true); }
+}
+
+void JNICALL Main_onPause(JNIEnv* env, jobject self) {
+    env->CallNonvirtualVoidMethod(self, C.Activity, M.Activity_onPause);
+    Failed(env);
+    SaveCookies(env);   // uygulama arka plana gecince (Android sonra kapatabilir)
 }
 
 void JNICALL Main_onDestroy(JNIEnv* env, jobject self) {
+    SaveCookies(env);
     if (U.page) { engine::ClosePage(U.page); U.page = 0; }
     env->CallNonvirtualVoidMethod(self, C.Activity, M.Activity_onDestroy);
 }
@@ -1564,7 +1816,11 @@ void PageLayoutReady(long long page, std::shared_ptr<const PageLayout> layout, s
 }
 
 void PageTitle(long long page, const std::wstring& title) {
-    RunOnUi([page, title]() { if (page == U.page) U.title = title; });
+    RunOnUi([page, title]() {
+        if (page != U.page) return;
+        U.title = title;
+        engine::HistoryAdd(U.currentUrl, title);
+    });
 }
 
 void PageUrl(long long page, const std::wstring& url) {
@@ -1572,6 +1828,7 @@ void PageUrl(long long page, const std::wstring& url) {
         if (page != U.page) return;
         U.currentUrl = url;
         if (U.histIdx >= 0 && size_t(U.histIdx) < U.history.size()) U.history[size_t(U.histIdx)].url = url;
+        engine::HistoryAdd(url, L"");
         Invalidate(Env());
     });
 }
@@ -1627,6 +1884,180 @@ void OpenExternal(const std::wstring& url) {
         env->CallVoidMethod(U.activity, M.Activity_startActivity, in);
         if (Failed(env)) Toast(env, L"Açacak uygulama bulunamadı");
     });
+}
+
+// Guncelleme: dogrulanmis APK'yi Indirilenler/merOS Shield klasorune yaz (MediaStore, izin gerekmez) ve yukleyiciyi ac.
+// Android yeni APK'nin ayni anahtarla imzalandigini ayrica denetler; kullanici "Guncelle"ye dokunur.
+std::mutex g_apkMu;
+jobject g_apkUri = nullptr;   // global ref
+
+bool OpenApkInstaller(std::wstring& err) {
+    std::lock_guard<std::mutex> lk(g_apkMu);
+    if (!g_apkUri) { err = L"İndirilen güncelleme bulunamadı."; return false; }
+    if (!M.Intent_setDataAndType || !M.Intent_addFlags) { err = L"Bu Android sürümünde yükleyici açılamadı."; return false; }
+    jobject uriRef = g_apkUri;
+    RunOnUi([uriRef]() {
+        JNIEnv* env = Env();
+        Frame fr(env, 8);
+        jobject in = env->NewObject(C.Intent, M.Intent_initAction, JStr(env, L"android.intent.action.VIEW"));
+        env->CallObjectMethod(in, M.Intent_setDataAndType, uriRef, JStr(env, L"application/vnd.android.package-archive"));
+        env->CallObjectMethod(in, M.Intent_addFlags, jint(0x1 | 0x10000000));   // GRANT_READ_URI_PERMISSION | NEW_TASK
+        env->CallVoidMethod(U.activity, M.Activity_startActivity, in);
+        if (Failed(env)) Toast(env, L"Yükleyici açılamadı. APK İndirilenler > merOS Shield klasöründe.");
+    });
+    return true;
+}
+
+bool InstallApk(const std::string& data, const std::wstring& name, std::wstring& err) {
+    if (!M.CV_init || !M.CV_putStr || !M.Act_getContentResolver || !M.CR_insert || !M.CR_openOutputStream || !M.DownloadsUri) {
+        err = L"Bu Android sürümünde güncelleme kaydedilemedi; sürüm sayfasından elle indirin.";
+        return false;
+    }
+    JNIEnv* env = Env();
+    if (!env || !U.activity) { err = L"Uygulama hazır değil."; return false; }
+    Frame fr(env, 32);
+    jobject cv = env->NewObject(M.ContentValues, M.CV_init);
+    env->CallVoidMethod(cv, M.CV_putStr, JStr(env, L"_display_name"), JStr(env, name.empty() ? std::wstring(L"merOS-Shield.apk") : name));
+    env->CallVoidMethod(cv, M.CV_putStr, JStr(env, L"mime_type"), JStr(env, L"application/vnd.android.package-archive"));
+    env->CallVoidMethod(cv, M.CV_putStr, JStr(env, L"relative_path"), JStr(env, L"Download/merOS Shield"));
+    jobject cr = env->CallObjectMethod(U.activity, M.Act_getContentResolver);
+    if (Failed(env) || !cr) { err = L"Dosya sistemi açılamadı."; return false; }
+    jobject uri = env->CallObjectMethod(cr, M.CR_insert, M.DownloadsUri, cv);
+    if (Failed(env) || !uri) { err = L"İndirilenler klasörüne yazılamadı."; return false; }
+    jobject os = env->CallObjectMethod(cr, M.CR_openOutputStream, uri);
+    if (Failed(env) || !os) { err = L"İndirilenler klasörüne yazılamadı."; return false; }
+    const size_t chunk = 1 << 20;
+    jbyteArray b = env->NewByteArray(jsize(chunk));
+    bool ok = b != nullptr;
+    for (size_t off = 0; ok && off < data.size(); off += chunk) {
+        size_t n = std::min(chunk, data.size() - off);
+        if (n != chunk) { env->DeleteLocalRef(b); b = env->NewByteArray(jsize(n)); if (!b) { ok = false; break; } }
+        env->SetByteArrayRegion(b, 0, jsize(n), reinterpret_cast<const jbyte*>(data.data() + off));
+        env->CallVoidMethod(os, M.OS_write, b);
+        if (Failed(env)) ok = false;
+    }
+    env->CallVoidMethod(os, M.OS_close);
+    if (Failed(env)) ok = false;
+    if (!ok) { err = L"Güncelleme dosyası yazılamadı (depolama dolu olabilir)."; return false; }
+    {
+        std::lock_guard<std::mutex> lk(g_apkMu);
+        if (g_apkUri) env->DeleteGlobalRef(g_apkUri);
+        g_apkUri = env->NewGlobalRef(uri);
+    }
+    return OpenApkInstaller(err);
+}
+
+// ---------------- TCP/TLS soket (WebSocket tasiyicisi) ----------------
+struct JSock {
+    jobject sock = nullptr, in = nullptr, out = nullptr;   // global ref
+    std::mutex mu;
+    std::atomic<bool> closed{false};
+    ~JSock() {
+        JNIEnv* env = Env();
+        if (!env) return;
+        if (sock) env->DeleteGlobalRef(sock);
+        if (in) env->DeleteGlobalRef(in);
+        if (out) env->DeleteGlobalRef(out);
+    }
+};
+
+std::shared_ptr<JSock> SockConnect(const std::wstring& host, int port, bool tls, int timeoutMs, std::wstring& err) {
+    JNIEnv* env = Env();
+    if (!env || !M.Sock_init || !M.Sock_connect || !M.ISA_init || !M.Sock_getIn || !M.Sock_getOut || !M.IS_readOff || !M.OS_writeOff ||
+        (tls && (!M.SSF_getDefault || !M.SSF_createLayered || !M.SSL_startHandshake || !M.Https_defaultVerifier || !M.HV_verify))) {
+        err = L"Bu Android sürümünde soket açılamadı.";
+        return nullptr;
+    }
+    Frame fr(env, 32);
+    jobject raw = env->NewObject(M.Socket, M.Sock_init);
+    jobject addr = env->NewObject(M.InetSockAddr, M.ISA_init, JStr(env, host), jint(port));
+    if (Failed(env) || !raw || !addr) { err = L"Adres çözülemedi."; return nullptr; }
+    env->CallVoidMethod(raw, M.Sock_connect, addr, jint(timeoutMs));
+    if (Failed(env)) { err = L"Sunucuya bağlanılamadı."; env->CallVoidMethod(raw, M.Sock_close); Failed(env); return nullptr; }
+    if (M.Sock_setNoDelay) { env->CallVoidMethod(raw, M.Sock_setNoDelay, jboolean(true)); Failed(env); }
+    env->CallVoidMethod(raw, M.Sock_setSoTimeout, jint(timeoutMs));
+    Failed(env);
+    jobject sock = raw;
+    if (tls) {
+        jobject f = env->CallStaticObjectMethod(M.SSLSockFactory, M.SSF_getDefault);
+        if (Failed(env) || !f) { err = L"TLS hazırlanamadı."; env->CallVoidMethod(raw, M.Sock_close); Failed(env); return nullptr; }
+        // katmanli TLS soketi: ana makine adi SNI olarak gider
+        sock = env->CallObjectMethod(f, M.SSF_createLayered, raw, JStr(env, host), jint(port), jboolean(true));
+        if (Failed(env) || !sock) { err = L"TLS bağlantısı kurulamadı."; env->CallVoidMethod(raw, M.Sock_close); Failed(env); return nullptr; }
+        env->CallVoidMethod(sock, M.SSL_startHandshake);
+        if (Failed(env)) { err = L"TLS el sıkışması başarısız (sertifika geçersiz olabilir)."; env->CallVoidMethod(sock, M.Sock_close); Failed(env); return nullptr; }
+        // sertifika ana makine adiyla eslesmeli (SSLSocket bunu kendisi denetlemez)
+        jobject ver = env->CallStaticObjectMethod(M.HttpsConn, M.Https_defaultVerifier);
+        jobject sess = env->CallObjectMethod(sock, M.SSL_getSession);
+        jboolean ok = (!Failed(env) && ver && sess) ? env->CallBooleanMethod(ver, M.HV_verify, JStr(env, host), sess) : jboolean(false);
+        if (Failed(env) || !ok) { err = L"Sertifika bu siteye ait değil."; env->CallVoidMethod(sock, M.Sock_close); Failed(env); return nullptr; }
+    }
+    jobject in = env->CallObjectMethod(sock, M.Sock_getIn);
+    jobject out = env->CallObjectMethod(sock, M.Sock_getOut);
+    if (Failed(env) || !in || !out) { err = L"Bağlantı akışları açılamadı."; env->CallVoidMethod(sock, M.Sock_close); Failed(env); return nullptr; }
+    auto s = std::make_shared<JSock>();
+    s->sock = env->NewGlobalRef(sock);
+    s->in = env->NewGlobalRef(in);
+    s->out = env->NewGlobalRef(out);
+    return s;
+}
+
+void SockSetTimeout(JSock& s, int ms) {
+    JNIEnv* env = Env();
+    if (!env || s.closed.load()) return;
+    env->CallVoidMethod(s.sock, M.Sock_setSoTimeout, jint(ms));
+    Failed(env);
+}
+
+int SockRead(JSock& s, char* buf, int n) {
+    JNIEnv* env = Env();
+    if (!env || s.closed.load() || n <= 0) return -1;
+    Frame fr(env, 4);
+    jbyteArray b = env->NewByteArray(n);
+    if (!b) { Failed(env); return -1; }
+    jint got = env->CallIntMethod(s.in, M.IS_readOff, b, jint(0), jint(n));
+    if (Failed(env) || got <= 0) return -1;
+    env->GetByteArrayRegion(b, 0, got, reinterpret_cast<jbyte*>(buf));
+    return got;
+}
+
+bool SockWrite(JSock& s, const char* data, size_t n) {
+    JNIEnv* env = Env();
+    if (!env || s.closed.load()) return false;
+    std::lock_guard<std::mutex> lk(s.mu);
+    Frame fr(env, 4);
+    jbyteArray b = env->NewByteArray(jsize(n));
+    if (!b) { Failed(env); return false; }
+    env->SetByteArrayRegion(b, 0, jsize(n), reinterpret_cast<const jbyte*>(data));
+    env->CallVoidMethod(s.out, M.OS_writeOff, b, jint(0), jint(n));
+    if (Failed(env)) return false;
+    if (M.OS_flush) { env->CallVoidMethod(s.out, M.OS_flush); if (Failed(env)) return false; }
+    return true;
+}
+
+void SockClose(JSock& s) {
+    if (s.closed.exchange(true)) return;
+    JNIEnv* env = Env();
+    if (!env) return;
+    env->CallVoidMethod(s.sock, M.Sock_close);   // bekleyen read SocketException ile doner
+    Failed(env);
+}
+
+void ClearCookies() {
+    JNIEnv* env = Env();
+    if (!env) return;
+    std::lock_guard<std::mutex> lk(g_cookieMu);
+    if (U.cookieMgr && M.CM_getCookieStore && M.CS_removeAll) {
+        Frame fr(env, 4);
+        jobject store = env->CallObjectMethod(U.cookieMgr, M.CM_getCookieStore);
+        if (!Failed(env) && store) { env->CallBooleanMethod(store, M.CS_removeAll); Failed(env); }
+    }
+    g_cookieExpiry.clear();
+    if (!U.filesDir.empty()) remove(CookieFile().c_str());
+}
+
+void ShowToast(const std::wstring& msg) {
+    RunOnUi([msg]() { Toast(Env(), msg); });
 }
 
 void VideoFrame(long long page, const std::wstring& key, int w, int h, std::shared_ptr<std::vector<uint8_t>> rgba) {
@@ -1759,6 +2190,7 @@ extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void*) {
     JNINativeMethod mainM[] = {
         {const_cast<char*>("onCreate"), const_cast<char*>("(Landroid/os/Bundle;)V"), reinterpret_cast<void*>(Main_onCreate)},
         {const_cast<char*>("onDestroy"), const_cast<char*>("()V"), reinterpret_cast<void*>(Main_onDestroy)},
+        {const_cast<char*>("onPause"), const_cast<char*>("()V"), reinterpret_cast<void*>(Main_onPause)},
         {const_cast<char*>("onBackPressed"), const_cast<char*>("()V"), reinterpret_cast<void*>(Main_onBackPressed)},
         {const_cast<char*>("onNewIntent"), const_cast<char*>("(Landroid/content/Intent;)V"), reinterpret_cast<void*>(Main_onNewIntent)},
         {const_cast<char*>("onConfigurationChanged"), const_cast<char*>("(Landroid/content/res/Configuration;)V"),
@@ -1779,7 +2211,7 @@ extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void*) {
         {const_cast<char*>("onClick"), const_cast<char*>("(Landroid/view/View;)V"), reinterpret_cast<void*>(Cb_onClickView)},
         {const_cast<char*>("onClick"), const_cast<char*>("(Landroid/content/DialogInterface;I)V"), reinterpret_cast<void*>(Cb_onClickDialog)},
     };
-    if (env->RegisterNatives(C.Main, mainM, 5) != 0 || env->RegisterNatives(C.PageView, viewM, 4) != 0 || env->RegisterNatives(C.Cb, cbM, 7) != 0) {
+    if (env->RegisterNatives(C.Main, mainM, 6) != 0 || env->RegisterNatives(C.PageView, viewM, 4) != 0 || env->RegisterNatives(C.Cb, cbM, 7) != 0) {
         ClearExc(env);
         return JNI_ERR;
     }

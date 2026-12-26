@@ -7,6 +7,7 @@ def classes():
     main.ctor("()V")
     main.native("onCreate", "(Landroid/os/Bundle;)V", ACC_PROTECTED)
     main.native("onDestroy", "()V", ACC_PROTECTED)
+    main.native("onPause", "()V", ACC_PROTECTED)
     main.native("onBackPressed", "()V")
     main.native("onNewIntent", "(Landroid/content/Intent;)V", ACC_PROTECTED)
     main.native("onConfigurationChanged", "(Landroid/content/res/Configuration;)V")
