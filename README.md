@@ -129,7 +129,7 @@ URL ──► [Network] WinHTTP + SChannel (HTTP/2, gzip, TLS 1.2/1.3) ──►
 | `src/i18n.*` | Turkish / English UI |
 | `src/main.cpp` | Window, tabs, tab threads (event loop, hang watchdog), navigation, forms, security policies |
 
-### Tab isolation(sandbox): a frozen tab does not freeze the browser
+### Tab isolation: a frozen tab does not freeze the browser
 
 Each tab's page lives on **its own thread**. DOM, style computation, merJS and layout run only there. The UI thread (window, tab strip, address bar, painting, scrolling) never waits on a tab:
 
@@ -318,6 +318,7 @@ Menu → **About merOS Shield / Updates** (or `about:update` in the address bar)
   - The running exe is renamed to `merOSShield.exe.old` and the new one takes its place. If something fails, the old version is restored.
   - The old file is deleted at the next launch.
   - If the program is in a folder it cannot write to (e.g. Program Files), a clear error message is shown.
+- **Android:** the same release is used. The app picks the `.apk` asset (e.g. `merOS-Shield.apk`), verifies its SHA-256, saves it to *Downloads/merOS Shield* and opens the Android installer; Android also checks that the new APK is signed with the same key. Open it from the menu → *merOS Shield about / update*.
 - **Publishing a new version:**
   1. Bump `kAppVersion` and build Release.
   2. On GitHub, go to *Releases → Draft a new release* and use the tag `v6.5.0`.
@@ -432,7 +433,7 @@ This version was **measured** against real Chrome (`tests/layoutdiff`): the same
 - **Shadow DOM:** `adoptedStyleSheets`, `<link rel=stylesheet>` inside shadow trees, `::part()`, customized built-in elements (`is="..."`) and form-associated custom elements (`ElementInternals`) are not available yet.
 - **Missing APIs:** `EventSource` and `WebAssembly` (`EventSource` is a placeholder that closes with an error event). IndexedDB is not persistent (cleared when the tab closes), and SubtleCrypto only supports `digest`.
 - **Workers** run on the same thread as the page. Asynchrony is correct, but there is no real parallelism (heavy worker computation also makes the page wait). A free assignment inside a worker (`x = 1`, without `var`) writes to the page's global object.
-- **Android:** WebSocket does not connect yet (error + `close` 1006).
+- **Android:** WebSocket runs on its own RFC 6455 implementation (`src/ws_core.cpp`) over Java sockets/TLS with SNI and hostname verification. Cookies (including session cookies) are kept in the app's private folder so sign-ins survive restarts; *History → Delete cookies and sessions* clears them.
 - **merJS modules:** a module that statically `import`s a module containing top-level `await` does not wait for it to finish (dynamic `import()` does). `await` in very rare positions (a class computed key, a destructuring default, an `x++` target) falls back to the old synchronous wait path.
 
 ## Roadmap

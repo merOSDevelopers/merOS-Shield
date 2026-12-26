@@ -241,6 +241,7 @@ Menü → **merOS Shield Hakkında / Güncelleme** (ya da adres çubuğuna `abou
 - `https://api.github.com/repos/<depo>/releases/latest` okunur; etiket (`v6.5.0`) `kAppVersion` ile karşılaştırılır. Açılışta arka planda sessizce denetlenir; yeni sürüm varsa menüde **●** işareti çıkar.
 - Sürümde **`merOSShield.exe`** adlı bir dosya (asset) olmalı. İndirme yalnızca `github.com` / `*.githubusercontent.com` adreslerinden yapılır; GitHub'ın verdiği **SHA-256 özeti** ile doğrulanır (uyuşmazsa dosya kullanılmaz), `MZ` başlığı denetlenir.
 - Kurulum: çalışan exe `merOSShield.exe.old` olarak yeniden adlandırılır, yenisi yerine konur (hata olursa eski sürüm geri alınır); eski dosya sonraki açılışta silinir. Program yazılamayan bir klasördeyse (ör. Program Files) açık bir hata mesajı gösterilir.
+- **Android:** aynı sürüm (release) kullanılır. Uygulama `.apk` dosyasını (ör. `merOS-Shield.apk`) seçer, SHA-256 ile doğrular, *İndirilenler/merOS Shield* klasörüne kaydeder ve Android yükleyicisini açar; Android ayrıca yeni APK'nın aynı anahtarla imzalandığını denetler. Menü → *merOS Shield hakkında / güncelleme*.
 - **Yeni sürüm yayınlamak:** `kAppVersion`'ı artır → Release derle → GitHub'da *Releases → Draft a new release*, etiket `v6.5.0`, `bin\x64\Release\merOSShield.exe` dosyasını ekle → *Publish*. Sürüm notları güncelleme sayfasında gösterilir (`#` başlık, `-` madde, `**kalın**`).
 
 ### Site uyumluluğu: CSS, CSSOM, gerçek getComputedStyle (v6.2)
@@ -316,7 +317,7 @@ Bu sürümde gerçek Chrome ile **ölçerek** karşılaştırma yapıldı (`test
 - Shadow DOM: `adoptedStyleSheets`, shadow ağacı içindeki `<link rel=stylesheet>`, `::part()`, özelleştirilmiş yerleşik öğeler (`is="..."`) ve form ilişkili özel öğeler (`ElementInternals`) henüz yok.
 - `EventSource` ve `WebAssembly` henüz yok (`EventSource` hata olayıyla kapanan yer tutucudur). IndexedDB kalıcı değil (sekme kapanınca silinir); SubtleCrypto yalnızca `digest`.
 - Worker'lar sayfayla aynı iş parçacığında çalışır: eşzamansızlık doğru, ama gerçek paralellik yok (ağır worker hesabı sayfayı da bekletir). Worker içinde serbest atama (`x = 1`, `var` olmadan) sayfanın global nesnesine yazar.
-- Android sürümünde WebSocket henüz bağlanmaz (hata + `close` 1006).
+- Android: WebSocket kendi RFC 6455 uygulamasıyla (`src/ws_core.cpp`) Java soketi/TLS üzerinde çalışır (SNI + ana makine adı doğrulaması). Çerezler (oturum çerezleri dahil) uygulamanın özel klasöründe saklanır, giriş yapılan siteler açık kalır; *Geçmiş → Çerezleri ve oturumları sil* ile temizlenir.
 - merJS: üst düzey `await` içeren bir modülü statik `import` eden modül, onun bitmesini beklemez (dinamik `import()` bekler). Çok nadir konumlardaki `await` (sınıf hesaplanan anahtarı, destructuring varsayılan değeri, `x++` hedefi) eski senkron bekleme yoluna düşer.
 
 ## Yol haritası
